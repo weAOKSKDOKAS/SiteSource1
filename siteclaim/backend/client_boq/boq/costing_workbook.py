@@ -517,11 +517,13 @@ def _production(ws, programme: Programme, model: CostingModel, where: _Ref) -> N
             value=(f"={where.get('inputs.contract_period_months')}"
                    f"*{where.get('inputs.working_days_per_month')}"))
     where.put("days_available", ws.title, f"$D${row}")
+    available_row = row
     row += 1
 
     ws.cell(row=row, column=2, value="RIGS REQUIRED (exact)")
     ws.cell(row=row, column=4, value=f"={where.get('work_days')}/{where.get('days_available')}")
     where.put("rigs_exact", ws.title, f"$D${row}")
+    exact_row = row
     row += 1
 
     ws.cell(row=row, column=2, value="RIGS REQUIRED (floor)")
@@ -535,6 +537,7 @@ def _production(ws, programme: Programme, model: CostingModel, where: _Ref) -> N
     ws.cell(row=row, column=6, value="nr")
     ws.cell(row=row, column=7, value="The floor is evidence; this is the confirmed execution choice.").font = NOTE
     where.put("rigs", ws.title, f"$D${row}")
+    rigs_row = row
     row += 1
 
     ws.cell(row=row, column=2, value="MOBILISATIONS SELECTED (human decision)").font = HEADING
@@ -548,7 +551,20 @@ def _production(ws, programme: Programme, model: CostingModel, where: _Ref) -> N
     ws.cell(row=row, column=4, value=f"={where.get('work_days')}/{where.get('rigs')}")
     ws.cell(row=row, column=6, value="work-day")
     where.put("selected_duration", ws.title, f"$D${row}")
+    duration_row = row
     row += 1
+
+    # THE BASIS SUPERVISION IS PRICED ON — decided ONCE, here, so no sheet can mix bases.
+    # Every downstream supervision formula (site-team cost, GFT count and cost, and their
+    # build-up rows) references these two aliases. Unconfirmed, the engine prices both teams
+    # for the contract period and counts the GFT off the unrounded rigs; a confirmed rig
+    # choice moves both onto the selected duration and count, and so does the sheet.
+    if programme.selection_confirmed:
+        where.put("supervision_days", ws.title, f"$D${duration_row}")
+        where.put("supervision_rigs", ws.title, f"$D${rigs_row}")
+    else:
+        where.put("supervision_days", ws.title, f"$D${available_row}")
+        where.put("supervision_rigs", ws.title, f"$D${exact_row}")
 
     ws.cell(row=row, column=2, value="Standing time")
     ws.cell(row=row, column=4,
@@ -694,7 +710,7 @@ def _resource_rates(ws, model: CostingModel, spread: Spread, where: _Ref) -> Non
 
     ws.cell(row=row, column=2, value="GFTs required")
     ws.cell(row=row, column=5,
-            value=f"=ROUNDUP({where.get('rigs')}/{where.get('gft_ratio')},0)")
+            value=f"=ROUNDUP({where.get('supervision_rigs')}/{where.get('gft_ratio')},0)")
     where.put("gfts", ws.title, f"$E${row}")
     row += 1
 
@@ -713,14 +729,14 @@ def _resource_rates(ws, model: CostingModel, spread: Spread, where: _Ref) -> Non
     ws.cell(row=row, column=2, value="Site team cost — full programme")
     ws.cell(row=row, column=5,
             value=(f"={where.get('contract_day')}*{where.get('teams')}"
-                   f"*{where.get('selected_duration')}")).number_format = MONEY
+                   f"*{where.get('supervision_days')}")).number_format = MONEY
     where.put("team_cost", ws.title, f"$E${row}")
     row += 1
 
     ws.cell(row=row, column=2, value="GFT cost — full programme")
     ws.cell(row=row, column=5,
             value=(f"={where.get('gft_day')}*{where.get('gfts')}"
-                   f"*{where.get('selected_duration')}")).number_format = MONEY
+                   f"*{where.get('supervision_days')}")).number_format = MONEY
     ws.cell(row=row, column=6,
             value="Zero until the GFT day-rate is entered — supervising the rigs is not free."
             ).font = NOTE
@@ -753,9 +769,9 @@ def _item_buildup(ws, model: CostingModel, buildup: Buildup, where: _Ref) -> Non
         linked_quantity = {
             DRIVER_FIXED: where.formula("mobilisations"),
             DRIVER_SITE_TEAM: (
-                f"={where.get('teams')}*{where.get('selected_duration')}"
+                f"={where.get('teams')}*{where.get('supervision_days')}"
             ),
-            DRIVER_GFT: f"={where.get('gfts')}*{where.get('selected_duration')}",
+            DRIVER_GFT: f"={where.get('gfts')}*{where.get('supervision_days')}",
         }.get(line.driver)
         qty = ws.cell(row=row, column=3, value=linked_quantity or line.quantity)
         qty.number_format = NUMBER

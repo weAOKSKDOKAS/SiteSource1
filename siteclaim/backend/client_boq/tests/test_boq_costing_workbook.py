@@ -263,3 +263,78 @@ class TestTheModelDrivesTheSheets:
                              build_register(programme, model, buildup, spread))
         book = openpyxl.load_workbook(io.BytesIO(raw))
         assert "a band somebody added" in [str(v) for v in _cells(book["01 Inputs"]).values()]
+
+
+class TestTheAdjustmentColumnsAreAnIdentityUntilSomebodySweeps:
+    """RULED (R10). The sweep surface (N base / O spread / P loading / Q adjusted) may exist only
+    as an IDENTITY while nothing is routed: O and P hold literal zeros, Q sums the three, and the
+    authoritative direct cost G re-derives from Q. So an untouched workbook prices exactly what
+    the engine priced, and the adjustment columns cannot move money merely by existing."""
+
+    def test_the_engine_side_an_unswept_row_keeps_its_base(self, parts):
+        priced = parts[4]
+        assert priced.rows, "the fixture prices rows"
+        for line in priced.rows:
+            assert line.sweep_spread_cost == 0.0
+            assert line.sweep_loading_cost == 0.0
+            assert line.direct_cost == line.base_direct_cost
+            assert line.cost_basis == line.base_cost_basis
+
+    def test_the_sheet_side_zeros_in_o_and_p_make_q_equal_n(self, book, parts):
+        priced = parts[4]
+        ws = book["05 BQ Priced"]
+        formulas = _formulas(ws)
+        for offset in range(len(priced.rows)):
+            r = 5 + offset
+            assert ws.cell(row=r, column=15).value == 0.0, f"O{r} must be a literal zero"
+            assert ws.cell(row=r, column=16).value == 0.0, f"P{r} must be a literal zero"
+            assert formulas[f"Q{r}"] == f"=SUM(N{r}:P{r})"
+            if f"G{r}" in formulas:
+                assert formulas[f"G{r}"] == f"=Q{r}"
+
+
+class TestTheSheetPricesTheBasisTheEnginePriced:
+    """The supervision alias, from the sheet's side. Unconfirmed, the engine prices both teams
+    for the contract period and counts the GFT off the unrounded rigs — so must every formula;
+    a confirmed rig choice moves the engine onto the selected duration — and the sheet follows.
+    One alias on 02 Production decides, so the sheets cannot mix bases."""
+
+    @staticmethod
+    def _production_cell(book, label):
+        ws = book["02 Production"]
+        row = next(c.row for cells in ws.iter_rows() for c in cells if c.value == label)
+        return f"'02 Production'!$D${row}"
+
+    @staticmethod
+    def _rates_formula(book, label):
+        ws = book["03 Resource Rates"]
+        row = next(c.row for cells in ws.iter_rows() for c in cells if c.value == label)
+        return ws.cell(row=row, column=5).value
+
+    def test_unconfirmed_supervision_runs_for_the_contract_period(self, book, parts):
+        programme = parts[1]
+        assert programme.selection_confirmed is False
+        available = self._production_cell(book, "Work-days available in the contract period, per rig")
+        exact = self._production_cell(book, "RIGS REQUIRED (exact)")
+        assert self._rates_formula(book, "Site team cost — full programme").endswith(f"*{available}")
+        assert self._rates_formula(book, "GFT cost — full programme").endswith(f"*{available}")
+        gfts = self._rates_formula(book, "GFTs required")
+        assert gfts.startswith(f"=ROUNDUP({exact}"), "the GFT is counted off the unrounded rigs"
+
+    def test_a_confirmed_choice_moves_the_sheet_with_the_engine(self, parts):
+        from client_boq.boq.programme import select_resources
+
+        model, programme, _, _, priced, register = parts
+        confirmed = programme.model_copy(deep=True)
+        select_resources(confirmed, model, rigs=3, mobilisations=2)
+        spread = build_spread(confirmed, model)
+        buildup = build_buildup(confirmed, model, spread)
+        raw = build_workbook(model, confirmed, spread, buildup, priced, register)
+        book = openpyxl.load_workbook(io.BytesIO(raw))
+
+        selected = self._production_cell(book, "Selected duration per spread")
+        rigs = self._production_cell(book, "RIGS SELECTED (human decision)")
+        assert self._rates_formula(book, "Site team cost — full programme").endswith(f"*{selected}")
+        assert self._rates_formula(book, "GFT cost — full programme").endswith(f"*{selected}")
+        gfts = self._rates_formula(book, "GFTs required")
+        assert gfts.startswith(f"=ROUNDUP({rigs}"), "the GFT follows the confirmed count"
