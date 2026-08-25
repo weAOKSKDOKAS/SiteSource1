@@ -61,10 +61,25 @@ def _msg(mid, ref="t.F1.gi", outbound=""):
 # The default
 # ---------------------------------------------------------------------------
 def test_polling_is_on_when_gmail_is_connected_and_nothing_is_set(monkeypatch):
+    # "Connected" is BOTH halves — the OAuth client config AND a usable token — exactly as
+    # `polling_enabled`'s docstring states ("NO USABLE TOKEN/LIBRARY … must not poll"). This test
+    # originally stubbed only the credentials, so it asserted ON for an install that could only
+    # log the same guaranteed failure forever.
     monkeypatch.setenv("DEMO_MODE", "")
     monkeypatch.delenv("GMAIL_POLLING_ENABLED", raising=False)
     monkeypatch.setattr(gmail_client, "credentials_configured", lambda: True)
+    monkeypatch.setattr(gmail_client, "token_state", lambda: ("valid", ""))
     assert reply_poller.polling_enabled() is True
+
+
+def test_polling_stays_off_with_credentials_but_no_usable_token(monkeypatch):
+    """Half-connected is not connected: a broken token must not poll and log the same guaranteed
+    failure forever."""
+    monkeypatch.setenv("DEMO_MODE", "")
+    monkeypatch.delenv("GMAIL_POLLING_ENABLED", raising=False)
+    monkeypatch.setattr(gmail_client, "credentials_configured", lambda: True)
+    monkeypatch.setattr(gmail_client, "token_state", lambda: ("missing", "no token file"))
+    assert reply_poller.polling_enabled() is False
 
 
 def test_an_unconfigured_install_does_not_poll(monkeypatch):

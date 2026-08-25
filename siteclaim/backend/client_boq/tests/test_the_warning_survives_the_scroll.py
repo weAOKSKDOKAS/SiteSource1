@@ -94,7 +94,10 @@ class TestTheBannerCannotScrollAway:
     def test_the_banner_is_filled_merged_and_wrapped(self):
         ws = _sheet(_provisional())
         assert ws["A3"].fill.fgColor.rgb == "FFF8D7DA"
-        assert "A3:M3" in {str(r) for r in ws.merged_cells.ranges}
+        # RE-ANCHORED (ruled): the sheet grew the sweep-adjustment columns N–Q, whose identity is
+        # pinned in test_boq_costing_workbook — so the banner that must not scroll away widened
+        # with it. M3 would leave the four new money columns standing outside the warning.
+        assert "A3:Q3" in {str(r) for r in ws.merged_cells.ranges}
         assert ws["A3"].alignment.wrap_text is True
         assert ws.row_dimensions[3].height == 30
 

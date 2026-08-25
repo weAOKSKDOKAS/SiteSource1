@@ -5,3 +5,11 @@
 ~$*
 siteclaim/backend/db/sitesource_live.db
 siteclaim/backend/db/sitesource_live.db.bak
+
+# Agent scratch directories and ad-hoc database copies — a database never enters the
+# repository by accident. The one committed DB is re-included by name below; the live DB is
+# named above and stays untracked.
+.codex_tmp/
+*.db.pre-showcase-backup
+*.db
+!siteclaim/backend/db/sitesource.db

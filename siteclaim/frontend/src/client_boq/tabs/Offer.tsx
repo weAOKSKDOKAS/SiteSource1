@@ -485,7 +485,7 @@ function FinalPricingPanel({
           ["Known cost", live.known_cost_total],
         ].map(([label, value]) => (
           <div key={String(label)} className="rounded-cb-btn border border-cb-divider bg-cb-panel px-2.5 py-2">
-            <div className="font-cb-mono text-[9px] text-cb-faint">{label}</div>
+            <div className="font-cb-mono text-[10px] text-cb-faint">{label}</div>
             <div className="mt-0.5 font-cb-mono text-[11px] font-semibold text-cb-ink-text">
               {money(Number(value ?? 0))}
             </div>
@@ -507,7 +507,7 @@ function FinalPricingPanel({
       <div className="mt-3 max-h-[360px] overflow-auto rounded-cb-btn border border-cb-divider">
         <table className="w-full min-w-[820px] text-left">
           <thead className="sticky top-0 bg-cb-panel">
-            <tr className="font-cb-mono text-[9px] uppercase tracking-cb-chip text-cb-faint">
+            <tr className="font-cb-mono text-[10px] uppercase tracking-cb-chip text-cb-faint">
               <th className="px-2 py-1.5">Ref</th>
               <th className="px-2 py-1.5">Description</th>
               <th className="px-2 py-1.5">Route / source</th>
@@ -920,7 +920,7 @@ function SubmitPanel({
             )}
           </div>
           {(state?.submission_drafts?.length ?? 0) > 0 && (
-            <p className="mt-1 font-cb-mono text-[9.5px] text-cb-muted">
+            <p className="mt-1 font-cb-mono text-[10px] text-cb-muted">
               Latest draft: {state?.submission_drafts[0]?.status} · revision {state?.submission_drafts[0]?.price_revision_id}
               {state?.submission_drafts[0]?.gmail_draft_id
                 ? ` · Gmail ${state.submission_drafts[0].gmail_draft_id}` : ""}
