@@ -464,17 +464,27 @@ def post_award(set_id: str, req: AwardRequest) -> dict:
 
 @router.post("/{set_id}/submission/draft")
 def post_submission_draft(set_id: str, req: SubmissionDraftRequest) -> dict:
-    """Create a reversible Gmail draft of the exact approved revision. Never sends or submits."""
+    """Prepare the exact approved revision into the durable outbox, then hand the frozen record
+    to the outbound mail layer for a reversible provider draft. Never sends or submits.
+
+    The bridge PREPARES and the outbound layer DRAFTS — this handler is the seam between them,
+    and it deliberately knows neither the provider's name nor its identifiers; both live with
+    ``pipeline.outbound`` and the outbox record."""
     from bridge import submission
-    from pipeline.gmail_client import GmailUnavailable
+    from pipeline import outbound
 
     try:
-        return submission.create_submission_draft(
+        payload = submission.prepare_submission_draft(
             set_id, revision_id=req.price_revision_id, to=req.to, subject=req.subject,
             body=req.body, created_by=req.created_by)
+        handoff = payload.pop("_handoff", None)
+        if handoff is not None:
+            provider = outbound.draft_prepared(handoff["record"], handoff["path"])
+            payload = submission.record_provider_draft(payload, provider)
+        return payload
     except submission.NotApproved as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except GmailUnavailable as exc:
+    except outbound.OutboundUnavailable as exc:
         raise HTTPException(
             status_code=503,
             detail=(f"{exc} The exact approved draft remains in the local outbox and can be "

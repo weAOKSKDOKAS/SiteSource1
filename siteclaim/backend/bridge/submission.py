@@ -296,6 +296,10 @@ def ensure_submission_table(conn: sqlite3.Connection) -> None:
             submitted_at TEXT NOT NULL,
             UNIQUE(set_id, submission_id)
         );
+        -- Provider identities deliberately absent (ruled): the bridge records THAT a draft was
+        -- prepared and its idempotency key; the ids the mail provider hands back live on the
+        -- durable outbox record (db/outbox.py), which is where the draft can actually be
+        -- reconstructed from. Reads merge them back by key.
         CREATE TABLE IF NOT EXISTS bridge_submission_drafts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             set_id TEXT NOT NULL,
@@ -304,8 +308,6 @@ def ensure_submission_table(conn: sqlite3.Connection) -> None:
             recipient TEXT NOT NULL,
             subject TEXT NOT NULL,
             body_hash TEXT NOT NULL,
-            gmail_draft_id TEXT NOT NULL DEFAULT '',
-            gmail_message_id TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL,
             created_by TEXT NOT NULL DEFAULT 'operator',
             created_at TEXT NOT NULL,
@@ -503,14 +505,18 @@ def is_submitted(set_id: str) -> bool:
     return load_submission(set_id) is not None
 
 
-def create_submission_draft(
+def prepare_submission_draft(
     set_id: str, *, revision_id: str, to: str, subject: str = "", body: str = "",
     created_by: str = "operator",
 ) -> dict:
-    """Prepare the exact approved offer and create a Gmail *draft*, never a send."""
+    """Prepare the exact approved offer into the durable outbox. PREPARE ONLY, never a send —
+    and (ruled) never a provider call either: the bridge freezes the reviewed content and
+    records its draft row, and the router hands the frozen record to ``pipeline.outbound`` for
+    the actual provider draft. When live drafting is still owed, the returned payload carries it
+    under ``"_handoff"`` for the router to pop and pass on."""
     from bridge import final_pricing
     from client_boq import store as cb_store
-    from db.outbox import mark_prepared_drafted, record_prepared
+    from db.outbox import record_prepared
     from pipeline.llm_client import demo_mode
     from pipeline.stage_03_dispatch.mailer import test_recipient
     from pipeline.workspace import Workspace
@@ -571,42 +577,22 @@ def create_submission_draft(
     }
     prepared = record_prepared([draft], outbox_path)[0]
     key = prepared["idempotency_key"]
+    # An exact retry finds the provider identities already stamped on the frozen record — the
+    # outbox, not this table, is where they live (ruled).
     draft_id = prepared.get("gmail_draft_id", "")
     message_id = prepared.get("gmail_message_id", "")
-    status = prepared.get("status", "prepared")
-
-    if not draft_id and not demo_mode():
-        from pipeline.gmail_client import create_draft_ids
-
-        draft_id, message_id = create_draft_ids(
-            actual_to, resolved_subject, resolved_body, attachments, ref=f"{ref}/{chosen}")
-        mark_prepared_drafted(key, draft_id, message_id, outbox_path)
-        status = "drafted_gmail"
-    elif demo_mode():
+    if demo_mode():
         status = "prepared_local"
+    elif draft_id:
+        status = "drafted"
+    else:
+        status = "prepared"
 
-    conn = bridge_conn()
-    try:
-        ensure_submission_table(conn)
-        conn.execute(
-            """
-            INSERT INTO bridge_submission_drafts
-                (set_id, price_revision_id, idempotency_key, recipient, subject, body_hash,
-                 gmail_draft_id, gmail_message_id, status, created_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(set_id, idempotency_key) DO UPDATE SET
-                gmail_draft_id = excluded.gmail_draft_id,
-                gmail_message_id = excluded.gmail_message_id, status = excluded.status
-            """,
-            (ref, chosen, key, actual_to, resolved_subject,
-             hashlib.sha256(resolved_body.encode("utf-8")).hexdigest(), draft_id, message_id,
-             status, created_by or "operator", _now()),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return {
-        "set_id": ref, "price_revision_id": chosen, "status": status,
+    _write_draft_row(ref, chosen, key, actual_to, resolved_subject, resolved_body, status,
+                     created_by)
+    payload = {
+        "set_id": ref, "price_revision_id": chosen,
+        "status": "drafted_gmail" if draft_id else status,
         "to": actual_to, "original_to": recipient,
         "test_recipient_active": bool(redirected), "subject": resolved_subject,
         "body": resolved_body, "gmail_draft_id": draft_id,
@@ -614,11 +600,66 @@ def create_submission_draft(
         "attachments": [{"filename": name, "size": len(data)} for name, data in attachments],
         "submitted": False,
         "message": ("Prepared locally in DEMO mode; no Gmail connection was used."
-                    if demo_mode() else "Gmail draft created. Review it in Gmail before sending."),
+                    if demo_mode() else
+                    ("Gmail draft created. Review it in Gmail before sending." if draft_id else
+                     "Prepared into the outbox; the draft is being handed to the mail layer.")),
     }
+    if status == "prepared":
+        payload["_handoff"] = {"record": prepared, "path": str(outbox_path)}
+    return payload
+
+
+def _write_draft_row(ref: str, revision_id: str, key: str, recipient: str, subject: str,
+                     body: str, status: str, created_by: str) -> None:
+    conn = bridge_conn()
+    try:
+        ensure_submission_table(conn)
+        conn.execute(
+            """
+            INSERT INTO bridge_submission_drafts
+                (set_id, price_revision_id, idempotency_key, recipient, subject, body_hash,
+                 status, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(set_id, idempotency_key) DO UPDATE SET status = excluded.status
+            """,
+            (ref, revision_id, key, recipient, subject,
+             hashlib.sha256(body.encode("utf-8")).hexdigest(),
+             status, created_by or "operator", _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def record_provider_draft(payload: dict, provider: dict) -> dict:
+    """Merge the outbound layer's draft identities into the prepared payload and mark the bridge
+    row ``drafted``. The identities themselves stay on the outbox record, which the outbound
+    layer already stamped; the bridge keeps only the state word."""
+    conn = bridge_conn()
+    try:
+        ensure_submission_table(conn)
+        conn.execute(
+            "UPDATE bridge_submission_drafts SET status = 'drafted' "
+            "WHERE set_id = ? AND idempotency_key = ?",
+            (payload.get("set_id", ""), payload.get("idempotency_key", "")),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    merged = {**payload, **provider}
+    merged.pop("_handoff", None)
+    return merged
 
 
 def load_submission_drafts(set_id: str) -> list[dict]:
+    """Draft rows with the provider identities merged back in from the durable outbox.
+
+    The bridge table stores THAT a draft was prepared; the ids the mail provider handed back
+    live on the outbox record (ruled), keyed by the same idempotency key. Rows written before
+    the split may still carry their own id columns — the outbox wins when it knows better."""
+    from db.outbox import read_outbox
+    from pipeline.workspace import Workspace
+
     ref = run_ref_for(set_id)
     conn = bridge_conn()
     try:
@@ -628,9 +669,23 @@ def load_submission_drafts(set_id: str) -> list[dict]:
             "SELECT * FROM bridge_submission_drafts WHERE set_id = ? ORDER BY created_at DESC",
             (ref,),
         ).fetchall()
-        return [dict(row) for row in rows]
     finally:
         conn.close()
+    by_key = {
+        str(record.get("idempotency_key", "")): record
+        for record in read_outbox(Workspace().artifacts_dir(ref) / "outbox.json")
+        if record.get("idempotency_key")
+    }
+    drafts: list[dict] = []
+    for row in rows:
+        draft = dict(row)
+        record = by_key.get(str(draft.get("idempotency_key", ""))) or {}
+        for field in ("gmail_draft_id", "gmail_message_id"):
+            draft[field] = record.get(field) or draft.get(field, "") or ""
+        if record.get("status") == "drafted_gmail":
+            draft["status"] = "drafted_gmail"
+        drafts.append(draft)
+    return drafts
 
 
 def submission_state(set_id: str) -> dict:

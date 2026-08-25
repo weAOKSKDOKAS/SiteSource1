@@ -76,3 +76,20 @@ def test_the_bridge_never_imports_the_gmail_path():
     for mod in (bridge.identity, bridge.parts, bridge.scope, bridge.decisions, bridge.router):
         source = open(mod.__file__, encoding="utf-8").read()
         assert "gmail" not in source.lower()
+
+
+def test_no_bridge_module_imports_the_mail_provider():
+    """The whole package this time, not just the scaffold five. RULED: an automated pass wired
+    `pipeline.gmail_client.create_draft_ids` into bridge/submission.py — outside the sweep above,
+    so the boundary held only where it happened to be measured. The bridge PREPARES (it freezes
+    the reviewed content into the durable outbox and records that it did); `pipeline.outbound`
+    DRAFTS. Wire-contract key names and user-facing strings may say Gmail; the provider CLIENT
+    may not be imported from anywhere in the bridge."""
+    import pathlib
+
+    import bridge
+
+    for path in sorted(pathlib.Path(bridge.__file__).parent.glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        assert "gmail_client" not in source, \
+            f"bridge/{path.name} reaches the mail provider; drafting belongs to pipeline.outbound"
