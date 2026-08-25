@@ -588,6 +588,11 @@ class ParsedDocumentSet(NullTolerant):
     slug: str = ""
     documents: list[str] = Field(default_factory=list)   # source filenames, in upload order
     clauses: list[ClauseItem] = Field(default_factory=list)
+    # In-scope parts/chunks that were NOT read (missing split PDF, no OCR text, a structuring
+    # call that failed) — one sentence each, naming the part so the re-run is targeted. The run
+    # records; `/review/approve` refuses to close the register while any entry stands. Absent on
+    # parses saved before the field existed, which correctly reads as "no recorded gaps".
+    unread: list[str] = Field(default_factory=list)
 
     def clause_index(self) -> dict[str, ClauseItem]:
         """clause_id → clause, for the s08 citation lookup."""

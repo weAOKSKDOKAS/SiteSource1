@@ -20,10 +20,18 @@ def _part(n, abbr, category, title=""):
 
 def _run(parts, notes):
     """`ingest_from_parts` with no readable file on disk — the filter is what is under test, and a
-    missing path is already a skip, so no model call and no PDF are involved."""
+    missing path never reaches the model, so no model call and no PDF are involved."""
     return s01_ingest.ingest_from_parts(
         [(p, "") for p in parts], "ND/2025/04", on_note=notes.append,
     )
+
+
+def _category_notes(notes):
+    """The notes the CATEGORY filter emits. An in-scope part whose file is absent now also
+    produces a recorded could-not-be-read note (ruled: the gap blocks approval, not the run —
+    see ``test_an_unread_part_blocks_the_signoff_not_the_run``); these fixtures have no files on
+    disk at all, so that note is expected here and is not this file's subject."""
+    return [n for n in notes if "could not be read" not in n]
 
 
 def test_a_bill_is_not_read_for_contractual_positions():
@@ -61,7 +69,7 @@ def test_a_set_that_has_contractual_parts_does_not_claim_otherwise():
 def test_nothing_is_reported_when_every_part_is_contractual():
     notes: list[str] = []
     _run([_part(1, "CT", "tender-instructions"), _part(2, "PS", "specifications")], notes)
-    assert notes == []
+    assert _category_notes(notes) == []
 
 
 def test_the_skip_list_is_exactly_pricing_and_drawings():
@@ -74,8 +82,10 @@ def test_the_uncategorised_bucket_is_still_read():
     """`other` is honest-uncategorised, not junk. Skipping it would silently drop a contractual
     document the classifier failed to place — the exact failure this module exists to prevent."""
     notes: list[str] = []
-    _run([_part(1, "X", "other")], notes)
-    assert notes == []
+    parsed = _run([_part(1, "X", "other")], notes)
+    assert _category_notes(notes) == []
+    assert any("01-x" in gap for gap in parsed.unread), \
+        "in scope — so its absent file is a recorded gap, not a silent skip"
 
 
 def test_the_category_test_is_case_and_whitespace_tolerant():

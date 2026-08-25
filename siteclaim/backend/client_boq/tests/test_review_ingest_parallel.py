@@ -130,12 +130,20 @@ def test_doc_names_keep_first_seen_input_order(make_part, stub):
     assert parsed.documents == [parts[0][1], parts[1][1]]
 
 
-def test_a_part_with_no_file_fails_closed_instead_of_shrinking_the_pack(make_part, stub):
-    stub(RecordingClient())
+def test_a_part_with_no_file_is_a_recorded_gap_that_survives_to_the_parse(make_part, stub):
+    """RULED: fail closed at the APPROVAL gate, not at the read. The run completes — the parts
+    that COULD be read are read and their clauses kept — and the gap is recorded on
+    ``parsed.unread``, where ``/review/approve`` refuses to close the register over it. (An
+    earlier automated pass raised here, which threw away every clause that had been read.)"""
+    client = stub(RecordingClient())
     ghost = (PartSpec(n=9, abbr="GHO", slug="gho", title="Missing", start=1, end=3,
                       category="contract-conditions"), "")
-    with pytest.raises(s01_ingest.IncompleteReviewRead, match="split PDF is missing"):
-        s01_ingest.ingest_from_parts([make_part(1, "AAA", 2), ghost], "T")
+    notes: list[str] = []
+    parsed = s01_ingest.ingest_from_parts([make_part(1, "AAA", 2), ghost], "T",
+                                          on_note=notes.append)
+    assert any("split PDF is missing" in gap for gap in parsed.unread)
+    assert len(parsed.clauses) == len(client.calls) > 0, "the readable part was still read"
+    assert any("cannot be approved" in n for n in notes), "and the person is told, in a sentence"
 
 
 # ---------------------------------------------------------------------------
@@ -195,24 +203,35 @@ def test_the_denominator_is_calls_not_parts(make_part, stub):
 
 
 # ---------------------------------------------------------------------------
-# One bad chunk stops the approvable review
+# One bad chunk is a recorded gap the approval gate refuses — never a lost run
 # ---------------------------------------------------------------------------
-def test_one_failing_chunk_fails_closed(make_part, stub):
-    """A smaller register is indistinguishable from a clean one, so one unread chunk is fatal."""
+def test_one_failing_chunk_is_recorded_and_the_rest_of_the_run_survives(make_part, stub):
+    """RULED. A smaller register must not be approvable — but a failed chunk must not destroy
+    the chunks that WERE read either (a 429 on chunk 40 of 41 is 40 chunks of paid work). So
+    the gap is recorded on ``parsed.unread`` — where the approval gate refuses it — and every
+    other chunk's clauses are kept."""
     client = stub(RecordingClient(fail_on="p3 "))
-    with pytest.raises(s01_ingest.IncompleteReviewRead, match="could not be structured"):
-        s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T")
+    notes: list[str] = []
+    parsed = s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T", on_note=notes.append)
+    assert sum("could not be structured" in gap for gap in parsed.unread) == 1
+    assert len(parsed.clauses) == len(client.calls) - 1, "one clause per SUCCESSFUL call"
+    assert any("could not be structured" in n for n in notes)
 
 
 def test_a_failing_chunk_still_advances_the_bar(make_part, stub):
     """Progress counts calls COMPLETED, not calls that succeeded. A bar that stalls on a failure
-    reports the run as hung when it is merely lossy — and the gap is reported elsewhere."""
+    reports the run as hung when it is merely lossy — and the gap is recorded on the parse."""
     client = stub(RecordingClient(fail_on="p3 "))
     seen: list[tuple[int, int]] = []
-    with pytest.raises(s01_ingest.IncompleteReviewRead):
-        s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T",
-                                     count_cb=lambda d, t: seen.append((d, t)))
+    s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T",
+                                 count_cb=lambda d, t: seen.append((d, t)))
     assert seen[-1] == (len(client.calls), len(client.calls))
+
+
+def test_a_clean_run_records_no_gaps(make_part, stub):
+    stub(RecordingClient())
+    parsed = s01_ingest.ingest_from_parts([make_part(1, "AAA", 6)], "T")
+    assert parsed.unread == []
 
 
 # ---------------------------------------------------------------------------

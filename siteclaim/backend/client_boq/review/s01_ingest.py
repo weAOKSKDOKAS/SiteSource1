@@ -60,8 +60,14 @@ _INSTRUCTION = (
 )
 
 
-class IncompleteReviewRead(RuntimeError):
-    """At least one in-scope tender page/chunk was not read, so no approvable register exists."""
+# AN UNREAD PAGE FAILS CLOSED AT THE APPROVAL GATE, NOT AT THE READ. Ruled, after both ends were
+# tried. An automated pass had the run itself raise (`IncompleteReviewRead`) on any unread part or
+# failed chunk — which threw away every clause that HAD been read: a rate-limit on chunk 40 of 41
+# destroyed 40 chunks of paid work and left the estimator nothing to look at. Before that, the gap
+# was swallowed entirely, and a shrunken register could be APPROVED. The ruled shape keeps both
+# truths: the run completes and every gap is recorded on ``ParsedDocumentSet.unread`` (and spoken
+# through ``on_note``), and ``/review/approve`` refuses to close the register while any gap
+# stands. Fail-open where the reading happens, fail-closed where the money is signed.
 
 
 def _chunk(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
@@ -87,37 +93,37 @@ def _chunk(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
 
 
 def _structure(client: LLMClient, body: str, label: str,
-               on_note: Optional[Callable[[str], None]] = None) -> list[ClauseItem]:
-    """One structuring call. A failed chunk aborts the review instead of producing a smaller pack.
+               on_note: Optional[Callable[[str], None]] = None) -> tuple[list[ClauseItem], str]:
+    """One structuring call → ``(clauses, gap)``, where ``gap`` is "" or one recorded sentence.
 
-    "Reported" was a claim this function did not keep. It returned ``[]`` and said nothing, and the
-    caller's comment asserted "the gap is already reported elsewhere" — which was not true either:
-    `on_note` existed on `ingest_from_parts` and had four call sites, all about deferred, skipped or
-    non-contractual parts, and none about a chunk that failed.
+    A failed chunk is a GAP the approval gate refuses, not a lost run. The history, because each
+    end of it has now been tried:
 
-    What that cost: a rate-limit or timeout storm during a review yields a register assembled from
-    fewer clauses than the pack contains, **indistinguishable from a pack with fewer departures**.
-    That register can then be approved, and the bid brief reads "nothing on the register is
-    unresolved and the review is approved" — a BID recommendation resting on clauses nobody read.
+    * Returning ``[]`` silently (the original): a rate-limit or timeout storm yields a register
+      assembled from fewer clauses than the pack contains, indistinguishable from a pack with
+      fewer departures — and it can be APPROVED. A bid recommendation resting on clauses nobody
+      read.
+    * Raising here (the automated sweep): chunk 40 of 41 hitting a 429 destroys the 40 chunks
+      that WERE read. The estimator gets nothing, and the re-run pays for everything again.
 
-    An unread chunk is now a sentence, and it names the part and the chunk so the re-run is
-    targeted rather than a whole document set re-read.
+    The ruled shape keeps both truths: the clauses that were read survive, the gap is recorded on
+    ``ParsedDocumentSet.unread`` where ``/review/approve`` refuses to close over it, and the
+    sentence names the part and chunk so the re-run is targeted.
     """
     try:
         parsed = client.complete_json(
             system=_SYSTEM, user=_INSTRUCTION + body, target_model=ParsedDocumentSet,
             purpose=f"client_boq-review-ingest-{label}",
         )
-    except Exception as exc:  # noqa: BLE001 — translate provider failure into a review-basis error
+    except Exception as exc:  # noqa: BLE001 — a failed chunk is a recorded gap, not a crash
         message = (
             f"chunk {label} could not be structured ({type(exc).__name__}: {exc}). Its clauses "
-            "would be absent from the register, so this review cannot be completed or approved. "
-            "Re-run the review to read it."
+            "are NOT in the register, so the register cannot be approved until a re-run reads it."
         )
         if on_note:
             on_note(message)
-        raise IncompleteReviewRead(message) from exc
-    return list(parsed.clauses)
+        return [], message
+    return list(parsed.clauses), ""
 
 
 # Categories the review does NOT read for contractual positions.
@@ -328,17 +334,15 @@ def ingest_from_parts(
                 f"(source pages {part.start}-{part.end}) ===\n{chunk}"
             )))
 
-    if unread:
+    if unread and on_note:
         detail = "; ".join(unread[:8])
         if len(unread) > 8:
             detail += f"; and {len(unread) - 8} more"
-        message = (
-            f"The review stopped because {len(unread)} in-scope part(s) were unread: {detail}. "
-            "Restore/OCR those parts and run the review again; a partial register cannot be approved."
+        on_note(
+            f"{len(unread)} in-scope part(s) could not be read: {detail}. The register below "
+            "covers what could be read; it cannot be approved until those parts are "
+            "restored/OCR'd and the review re-run."
         )
-        if on_note:
-            on_note(message)
-        raise IncompleteReviewRead(message)
 
     if count_cb is not None:
         count_cb(0, len(tasks))           # the honest denominator, known only now
@@ -360,7 +364,7 @@ def ingest_from_parts(
     done_lock = threading.Lock()
     done_count = 0
 
-    def _one(task: tuple[PartSpec, str, int, str]) -> list[ClauseItem]:
+    def _one(task: tuple[PartSpec, str, int, str]) -> tuple[list[ClauseItem], str]:
         nonlocal done_count
         part, _source, chunk_no, body = task
         try:
@@ -378,8 +382,11 @@ def ingest_from_parts(
 
     results = run_calls(_one, tasks)
 
-    # Stitched back in input order, so clause ordering is identical to the sequential run.
-    for (part, source, _chunk_no, _body), found in zip(tasks, results):
+    # Stitched back in input order, so clause ordering is identical to the sequential run — and
+    # so the recorded gaps land in input order too, not in whichever order the failures happened.
+    for (part, source, _chunk_no, _body), (found, gap) in zip(tasks, results):
+        if gap:
+            unread.append(gap)
         for clause in found:
             clause.part_id = part.part_id
             if not clause.source_doc:
@@ -388,7 +395,8 @@ def ingest_from_parts(
 
     if count_cb is not None and tasks:
         count_cb(len(tasks), len(tasks))
-    return ParsedDocumentSet(name=project_name, documents=doc_names, clauses=clauses)
+    return ParsedDocumentSet(name=project_name, documents=doc_names, clauses=clauses,
+                             unread=unread)
 
 
 def ingest_review_documents(
@@ -410,6 +418,7 @@ def ingest_review_documents(
     # Live: persist originals and extract text per document.
     doc_names: list[str] = []
     blocks: list[str] = []
+    unread: list[str] = []
     for filename, content_type, data in uploads:
         name = filename or "document"
         doc_names.append(name)
@@ -417,10 +426,13 @@ def ingest_review_documents(
             workspace.save_upload(project_name, name, data)
         text, _page_images = extract_document(data, content_type, table_aware=True)
         if not text.strip():
-            raise IncompleteReviewRead(
-                f"The review stopped because {name!r} yielded no searchable/OCR text. "
-                "OCR or replace the file and run the review again; a partial register cannot be approved."
+            # Recorded, not raised: the other documents still get read, and the approval gate
+            # refuses to close the register while this gap stands.
+            unread.append(
+                f"{name!r} yielded no searchable/OCR text — OCR or replace the file and run "
+                "the review again"
             )
+            continue
         blocks.append(f"=== {name} ===\n{text}")
 
     user = _INSTRUCTION + "\n\n".join(blocks) + f"\n\nDocument names: {doc_names}"
@@ -430,4 +442,6 @@ def ingest_review_documents(
     )
     if not parsed.documents:
         parsed = parsed.model_copy(update={"documents": doc_names})
+    if unread:
+        parsed = parsed.model_copy(update={"unread": list(parsed.unread) + unread})
     return parsed

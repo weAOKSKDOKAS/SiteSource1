@@ -2345,6 +2345,23 @@ def post_review_approve(req: ReviewApproval, actor: str = Depends(_actor)) -> Ga
         register = store.load_register(conn, req.set_id)
         if register is None:
             raise HTTPException(status_code=404, detail=f"No review register for set {req.set_id!r}.")
+        parsed = store.load_parsed(conn, req.set_id)
+        if req.approved:
+            # RULED: an unread page fails closed HERE, not at the read. The review run records
+            # every part or chunk it could not read on the parse; per-line verdicts stay
+            # recordable meanwhile, but the register cannot CLOSE over pages nobody saw.
+            gaps = list(parsed.unread) if parsed is not None else []
+            if gaps:
+                preview = "; ".join(gaps[:6])
+                if len(gaps) > 6:
+                    preview += f"; and {len(gaps) - 6} more"
+                raise HTTPException(
+                    status_code=409,
+                    detail=(f"The register cannot close: {len(gaps)} in-scope part(s) or "
+                            f"chunk(s) were never read — {preview}. A sign-off would cover "
+                            "clauses nobody saw. Restore or OCR the named files and run the "
+                            "review again."),
+                )
         item_numbers = {item.item for item in register.items}
         unknown = (set(req.decisions) | set(req.negotiations)) - item_numbers
         if unknown:
@@ -2391,7 +2408,6 @@ def post_review_approve(req: ReviewApproval, actor: str = Depends(_actor)) -> Ga
                         f"machine status: {preview}{suffix}. Confirm, dismiss, or query every finding first."),
             )
 
-        parsed = store.load_parsed(conn, req.set_id)
         clause_index = parsed.clause_multimap() if parsed is not None else {}
         raised: list[str] = []
         for item in register.items:
