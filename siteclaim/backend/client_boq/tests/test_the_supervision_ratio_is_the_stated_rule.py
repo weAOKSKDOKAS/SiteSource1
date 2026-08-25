@@ -141,6 +141,31 @@ def test_both_resources_reach_the_buildup_as_their_own_rows():
     assert "GFT" in gft.label
 
 
+def test_an_unconfirmed_programme_keeps_the_contract_period_and_one_mobilisation():
+    """The default basis, pinned as a default. `derive()` alone — no confirmed rig choice — must
+    price both supervision teams for the days the contract makes available, count the GFT off the
+    unrounded `rigs_exact`, and mobilise ONCE. Only an actual choice (`select_resources` without
+    the provisional flag — a person's saved ProgrammeChoice) may move any of it. This exists
+    because an automated sweep once moved the default to the provisional selection's basis and
+    the change surfaced as a −2.3% supervision quantity nobody had chosen."""
+    from client_boq.boq.programme import select_resources
+
+    programme, spread, model = _spread_for(months=8)
+    assert programme.selection_confirmed is False
+    assert spread.supervision_duration_days == pytest.approx(
+        programme.work_days_available_per_rig)
+    assert spread.gfts_required == math.ceil(programme.rigs_exact / spread.gft_ratio)
+
+    mob = build(programme, model, spread).index()["mobilise"]
+    assert mob.quantity == 1.0
+    assert mob.total_cost == pytest.approx(mob.unit_cost)
+
+    select_resources(programme, model, rigs=3, mobilisations=2)
+    confirmed = build_spread(programme, model)
+    assert programme.selection_confirmed is True
+    assert confirmed.supervision_duration_days == pytest.approx(programme.work_days / 3)
+
+
 def test_the_gft_row_says_so_loudly_when_it_has_no_rate():
     """The GFT ships at rate 0 — it is your cost, not a market figure. A resource that is REQUIRED
     and prices at nothing must say so rather than quietly contributing zero."""

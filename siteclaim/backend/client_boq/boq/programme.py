@@ -141,6 +141,11 @@ class Programme(BaseModel):
     selected_mobilisations: int = 0
     selected_duration_work_days: float = 0.0
     selected_duration_calendar_days: float = 0.0
+    # True only when the selection above came from an actual choice (a saved ProgrammeChoice, or
+    # engine code applying one) — never from the provisional seeding in derive()/rebase_work_days().
+    # The build-up branches on this: unconfirmed, supervision runs for the contract period and
+    # mobilisation prices ONCE, exactly as before the choice feature existed.
+    selection_confirmed: bool = False
     standing_hours: float = 0.0
 
     mazier_samples: int = 0
@@ -227,10 +232,10 @@ def derive(quantities: Quantities, model: CostingModel) -> Programme:
         programme.rigs_required = math.ceil(programme.rigs_exact)
     programme.standing_hours = (programme.work_days * model.value("standing_allowance")
                                 * model.value("hours_per_day", 8.0))
-    # `derive()` remains a pure evidence surface. One mobilisation preserves the historical
-    # unconfirmed build-up; `_resolve_programme_choice` replaces it with the explicit choice (or
-    # its clearly provisional fallback) on the authoritative costing path.
-    select_resources(programme, model, max(1, programme.rigs_required), 1)
+    # `derive()` remains a pure evidence surface. The provisional seeding gives every consumer a
+    # figure to show without opening the estimator's gate: the build-up ignores it until
+    # `_resolve_programme_choice` applies a confirmed choice on the authoritative costing path.
+    select_resources(programme, model, max(1, programme.rigs_required), 1, provisional=True)
 
     _materials(programme, model)
     programme.checks = _checks(programme, model)
@@ -272,13 +277,21 @@ def rebase_work_days(programme: Programme, model: CostingModel, work_days: float
         result.work_days * model.value("standing_allowance") * model.value("hours_per_day", 8.0)
     )
     result.checks = _checks(result, model)
-    select_resources(result, model, max(1, result.rigs_required), 1)
+    select_resources(result, model, max(1, result.rigs_required), 1, provisional=True)
     return result
 
 
 def select_resources(programme: Programme, model: CostingModel, rigs: int,
-                     mobilisations: int) -> Programme:
-    """Apply the effective rig/mobilisation choice to a programme in place."""
+                     mobilisations: int, *, provisional: bool = False) -> Programme:
+    """Apply the effective rig/mobilisation choice to a programme in place.
+
+    ``provisional`` marks the engine's own seeding — derive(), rebase_work_days() and the
+    router's no-current-choice fallback. The numbers are still recorded so every consumer has a
+    figure to show, but the build-up keeps pricing supervision on the contract-period basis and
+    one mobilisation until this is called without the flag, which only happens for a choice a
+    person actually made.
+    """
+    programme.selection_confirmed = not provisional
     programme.selected_rigs = max(1, int(rigs))
     programme.selected_mobilisations = max(0, int(mobilisations))
     programme.selected_duration_work_days = (

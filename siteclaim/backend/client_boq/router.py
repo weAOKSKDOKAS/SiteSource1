@@ -5980,8 +5980,11 @@ def _resolve_programme_choice(
             )
 
     if not current:
+        # The same provisional seeding as derive(): one mobilisation, and the build-up keeps the
+        # contract-period supervision basis. Mobilisations must NOT default to the rig count —
+        # that would price rigs nobody has chosen yet.
         fallback_rigs = max(1, programme.rigs_required)
-        boq_programme.select_resources(programme, model, fallback_rigs, fallback_rigs)
+        boq_programme.select_resources(programme, model, fallback_rigs, 1, provisional=True)
 
     effective = boq_optimiser.option_for(
         programme, model, programme.selected_rigs, programme.selected_mobilisations
