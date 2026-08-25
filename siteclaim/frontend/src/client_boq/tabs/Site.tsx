@@ -17,6 +17,7 @@ import { api, isNotYet, readFailure } from "../api";
 import { Divider, DocTab, Rail, RailFolded, usePanes, usePersisted } from "../chrome";
 import { PageView } from "../PageView";
 import { AccessMap } from "../site/AccessMap";
+import { DrawingAccess } from "../site/DrawingAccess";
 import { Photos } from "../site/Photos";
 import { ScheduleImport } from "../site/ScheduleImport";
 import type {
@@ -750,6 +751,8 @@ function HolesView({
           </span>
         )}
       </div>
+
+      <DrawingAccess setId={setId} onSelect={onSelect} />
 
       <div className="grid gap-2 p-3 [grid-template-columns:repeat(auto-fill,minmax(150px,1fr))]">
         {shown.map((s) => (

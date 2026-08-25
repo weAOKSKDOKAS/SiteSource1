@@ -1019,6 +1019,84 @@ export interface PhotoReadResponse {
   waiting_on?: string;
 }
 
+// The drawing read for ACCESS EVIDENCE. One reading per located hole, each a description of what is
+// drawn around it — and structurally never an access class, a distance, or a cost. It is the
+// drawing half of the same evidence the access board assembles; the estimator classes, the reader
+// only looks. See `boq/drawing_access.py` for the shape's refusals.
+export interface DrawnFeature {
+  /** road · track · footpath · contour · watercourse · building · vegetation · other. */
+  kind: string;
+  what_is_drawn: string;
+  /** The name printed on the drawing, or "" when none is printed or it runs off the crop's edge —
+   *  never a guessed completion. */
+  printed_name: string;
+  /** Where it sits relative to the hole, in WORDS — never metres. */
+  where: string;
+  why_it_might_matter: string;
+  confidence: "high" | "medium" | "low";
+}
+
+export interface CropReading {
+  station: string;
+  features: DrawnFeature[];
+  could_not_read: string;
+  problems: string[];
+  /** One line for a card, assembled server-side: the named roads, else the kinds, else "nothing". */
+  summary: string;
+  /** The registered sheet whose grid contained this hole. */
+  sheet: string;
+}
+
+export interface DrawingAccessResponse {
+  set_id: string;
+  window_m?: number;
+  readings: CropReading[];
+  /** Holes on no registered sheet, or whose drawing file could not be rendered — named, never
+   *  read from nothing. */
+  unread: string[];
+  headline?: string;
+  waiting_on?: string;
+}
+
+// The mobilisation strategy comparison — a PROPOSAL surface, each strategy priced through the same
+// rig-curve path the costing screen already uses. It marks the cheapest usable option and decides
+// nothing; confirming one is the estimator's act through the programme control. See
+// `boq/mobilisation.py`.
+export interface MobClusterSummary {
+  label: string;
+  stations: string[];
+  holes: number;
+  easting: number;
+  northing: number;
+  /** Access class → hole count a HUMAN decided; "" is the undecided share. Read, never written. */
+  class_counts: Record<string, number>;
+}
+
+export interface MobStrategy {
+  key: string;
+  label: string;
+  rigs: number;
+  mobilisations: number;
+  /** optimiser.option_for over (rigs, mobilisations); null when the programme cannot be priced. */
+  cost: number | null;
+  /** Straight-line nearest-neighbour tour across the clusters one spread visits, in METRES — a
+   *  heuristic, and never converted to money. 0 when each cluster is mobilised separately. */
+  tour_m: number;
+  rationale: string;
+  problems: string[];
+}
+
+export interface MobilisationResponse {
+  set_id: string;
+  clusters: MobClusterSummary[];
+  strategies: MobStrategy[];
+  cheapest_key: string;
+  radius_m: number;
+  notes: string[];
+  cheapest: MobStrategy | null;
+  waiting_on?: string;
+}
+
 /** A grounded answer. Deliberately has no field for a rate, a duration, a class or a verdict —
  *  there is nowhere to put the kind of answer a chat box would otherwise invent. */
 /** One persisted discussion. Everything the reply carried, including what validation stripped —

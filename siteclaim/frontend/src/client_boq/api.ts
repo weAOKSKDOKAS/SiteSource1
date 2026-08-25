@@ -67,6 +67,8 @@ import type {
   ConditionsResponse,
   CostingModelShape,
   CostingResponse,
+  DrawingAccessResponse,
+  MobilisationResponse,
   PhotoReadResponse,
   PhotoRow,
   LibraryModelResponse,
@@ -397,6 +399,14 @@ export const api = {
       recomputed: { work_days: number; rigs_required: number; proposal_n: number | null; total: number };
       problems: string[];
     }>("/costing/assumption-value", { set_id: setId, key, value }),
+  /** The mobilisation strategy comparison — a few honest ways to deploy the spreads, each priced
+   *  through the rig curve's own path, the cheapest usable one marked. It proposes and decides
+   *  nothing: confirming a strategy is done through `setProgrammeChoice` above. A tender with no
+   *  located take-off, or no priced bill, comes back with `waiting_on` set and no strategies. */
+  mobilisation: (setId: string, radiusM?: number) =>
+    get<MobilisationResponse>(
+      `/costing/${setId}/mobilisation${radiusM ? `?radius_m=${radiusM}` : ""}`,
+    ),
   conditions: (setId: string) => get<ConditionsResponse>(`/costing/${setId}/conditions`),
   /** Ask about ONE tender, answered only from its own ground. See `boq/ask.py` for what the
    *  answer's shape refuses to let it say. */
@@ -631,6 +641,12 @@ export const api = {
     get<AccessBoardResponse>(
       `/site/${setId}/access${radiusM ? `?radius_m=${radiusM}` : ""}`,
     ),
+  /** Read the drawing WINDOW around every located hole for access evidence — what is drawn near
+   *  it (the nearest road by name, a track, contour tightness), and never an access class. A
+   *  proposal that saves nothing. Holes on no registered sheet come back in `unread`; DEMO reads
+   *  the baked crop per hole, fully offline. */
+  readDrawingAccess: (setId: string) =>
+    post<DrawingAccessResponse>(`/site/${setId}/access/read`, {}),
   /** Class one hole. "" un-decides it; C says in its note that it has no bill item to sit on. */
   setStationClass: (setId: string, station: string, accessClass: string) =>
     post<{ counts: Record<string, number>; decided_by: string; note: string }>("/site/class", {

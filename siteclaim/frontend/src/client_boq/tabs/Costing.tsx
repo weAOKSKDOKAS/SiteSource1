@@ -8,7 +8,7 @@
 // Nothing here blocks. The register warns and the checks warn; the sweep is the app's only hard stop.
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isNotYet, readFailure } from "../api";
 import { BillPicker } from "../BillPicker";
 import { Ask } from "../costing/Ask";
 import { Conditions } from "../costing/Conditions";
@@ -17,6 +17,8 @@ import type {
   AssumptionRow,
   CostingCheck,
   CostingResponse,
+  MobilisationResponse,
+  MobStrategy,
   PricedRow,
   StoredProgrammeChoice,
   WhatIfApplyResponse,
@@ -42,6 +44,13 @@ export function Costing({
   // engine on every read (propose, derive, spread, build, price, assumptions), so there is plenty
   // to throw. The message is kept so the screen can say which of the two happened.
   const [failure, setFailure] = useState("");
+  // A strategy the estimator asked to carry up into the programme control — its rig and
+  // mobilisation counts, and a nonce so picking the same strategy twice still re-applies. It
+  // PREFILLS the confirm control; it never confirms. The person still writes why and presses the
+  // button, because opening the programme gate is theirs and this panel only proposes.
+  const [prefill, setPrefill] = useState<{ rigs: number; mobilisations: number; nonce: number } | null>(
+    null,
+  );
 
   const load = useCallback(async () => {
     try {
@@ -221,8 +230,16 @@ export function Costing({
           <ProgrammeDecision
             data={data}
             setId={setId}
+            prefill={prefill}
             onChanged={load}
             onError={onError}
+          />
+
+          <Mobilisation
+            setId={setId}
+            onPrefill={(rigs, mobilisations) =>
+              setPrefill({ rigs, mobilisations, nonce: Date.now() })
+            }
           />
 
           <div className="mt-3 space-y-1.5">
@@ -388,11 +405,15 @@ function isStoredProgrammeChoice(
 function ProgrammeDecision({
   data,
   setId,
+  prefill,
   onChanged,
   onError,
 }: {
   data: CostingResponse;
   setId: string;
+  /** Rig/mobilisation counts a mobilisation strategy asked to carry into this control. Applied to
+   *  the inputs only — the basis and the confirm press stay the estimator's. */
+  prefill?: { rigs: number; mobilisations: number; nonce: number } | null;
   onChanged: () => Promise<void>;
   onError: (msg: string) => void;
 }) {
@@ -420,6 +441,14 @@ function ProgrammeDecision({
     setMobilisations(nextStored?.mobilisations ?? nextRigs);
     setBasis(nextStored?.basis ?? "");
   }, [data]);
+
+  // A mobilisation strategy carried up. Keyed on the nonce so re-picking the same strategy
+  // re-applies, and it touches only the numbers — never the basis, never the confirm.
+  useEffect(() => {
+    if (!prefill) return;
+    setRigs(prefill.rigs);
+    setMobilisations(prefill.mobilisations);
+  }, [prefill?.nonce]);
 
   const sourceView = data.programme_sources[source];
   const curve = sourceView?.optimiser ?? data.optimiser;
@@ -620,6 +649,165 @@ function Figure({
         {value}
       </div>
       {note && <div className="font-cb-sans text-[10px] text-cb-muted">{note}</div>}
+    </div>
+  );
+}
+
+/** The mobilisation strategy comparison — a few honest ways to deploy the spreads, each priced
+ *  through the rig curve's own path. It PROPOSES: the cheapest usable one is badged, and "copy to
+ *  programme" carries a strategy's numbers up into the confirm control without confirming anything.
+ *  The drawing-access read on the Site step is what informs the class split behind these; here the
+ *  estimator sees what each choice costs. Advisory, so a fault or a wait is a quiet line, never a
+ *  blocker. */
+function Mobilisation({
+  setId,
+  onPrefill,
+}: {
+  setId: string;
+  onPrefill: (rigs: number, mobilisations: number) => void;
+}) {
+  const [data, setData] = useState<MobilisationResponse | null>(null);
+  const [failed, setFailed] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    setData(null);
+    setFailed("");
+    api
+      .mobilisation(setId)
+      .then((r) => live && setData(r))
+      // The endpoint answers 200 with `waiting_on`, so a throw here is a real fault, not a state.
+      .catch((e) => live && setFailed(isNotYet(e) ? "" : readFailure(e)));
+    return () => {
+      live = false;
+    };
+  }, [setId]);
+
+  if (failed) {
+    return (
+      <p className="mt-3 font-cb-sans text-[10.5px] leading-[1.5] text-cb-muted">
+        The mobilisation comparison could not be read ({failed}). The programme control above is
+        unaffected.
+      </p>
+    );
+  }
+  if (!data) return null;
+
+  const { strategies, clusters, cheapest_key, notes } = data;
+  const holes = clusters.reduce((sum, c) => sum + c.holes, 0);
+
+  return (
+    <div className="mt-4 rounded-cb-card border border-cb-border bg-cb-page p-3">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <div className="font-cb-sans text-[12px] font-semibold text-cb-ink-text">
+          Mobilisation strategy — a comparison, not a decision
+        </div>
+        {clusters.length > 0 && (
+          <span className="font-cb-mono text-[10px] text-cb-faint">
+            {clusters.length} cluster(s) · {holes} located hole(s) · {data.radius_m.toFixed(0)} m radius
+          </span>
+        )}
+      </div>
+      <p className="mt-0.5 max-w-2xl font-cb-sans text-[10.5px] leading-[1.55] text-cb-muted">
+        Each way of deploying the drilling spreads, priced through the same rig curve the programme
+        uses above. The cheapest usable one is marked — adopting any of them is your act: copy its
+        numbers into the programme control above, say why, and confirm.
+      </p>
+
+      {strategies.length === 0 ? (
+        <p className="mt-2 font-cb-sans text-[10.5px] leading-[1.5] text-cb-body">
+          {data.waiting_on ??
+            notes[0] ??
+            "No spatial strategy to compare yet — the take-off has no located holes to cluster."}
+        </p>
+      ) : (
+        <div className="mt-3 grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(240px,1fr))]">
+          {strategies.map((s) => (
+            <StrategyCard
+              key={s.key}
+              strategy={s}
+              cheapest={s.key === cheapest_key}
+              onCopy={() => onPrefill(s.rigs, s.mobilisations)}
+            />
+          ))}
+        </div>
+      )}
+
+      {notes.length > 0 && strategies.length > 0 && (
+        <div className="mt-2 space-y-1">
+          {notes.map((note) => (
+            <p key={note} className="font-cb-sans text-[10px] leading-[1.5] text-cb-muted">
+              • {note}
+            </p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StrategyCard({
+  strategy,
+  cheapest,
+  onCopy,
+}: {
+  strategy: MobStrategy;
+  cheapest: boolean;
+  onCopy: () => void;
+}) {
+  const usable = strategy.cost !== null && strategy.problems.length === 0;
+  return (
+    <div
+      className={cx(
+        "flex flex-col gap-1.5 rounded-cb-card border p-2.5",
+        cheapest ? "border-cb-ok bg-cb-ok-tint" : "border-cb-border bg-cb-surface",
+      )}
+    >
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="font-cb-sans text-[11px] font-semibold text-cb-ink-text">
+          {strategy.label}
+        </span>
+        {cheapest && (
+          <span className="rounded-cb-chip bg-cb-ok px-1.5 py-0.5 font-cb-mono text-[9px] font-semibold tracking-cb-chip text-white">
+            CHEAPEST
+          </span>
+        )}
+      </div>
+      <div className="font-cb-mono text-[15px] font-semibold text-cb-ink-text">
+        {strategy.cost === null ? "— not priced" : money(strategy.cost)}
+      </div>
+      <div className="font-cb-mono text-[10px] text-cb-muted">
+        {strategy.rigs} rig(s) · {strategy.mobilisations} mobilisation(s)
+        {strategy.tour_m > 0 && (
+          <>
+            {" · "}
+            <span title="A nearest-neighbour tour — a heuristic, in metres, never converted to money.">
+              {strategy.tour_m.toLocaleString("en-US", { maximumFractionDigits: 0 })} m tour
+            </span>
+          </>
+        )}
+      </div>
+      <p className="font-cb-sans text-[10px] leading-[1.5] text-cb-body">{strategy.rationale}</p>
+      {strategy.problems.map((problem) => (
+        <p key={problem} className="font-cb-sans text-[10px] leading-[1.5] text-cb-bad-dark">
+          {problem}
+        </p>
+      ))}
+      <div className="mt-0.5">
+        <Button
+          variant="ghost"
+          className="text-[10px]"
+          disabled={!usable}
+          disabledReason={
+            strategy.cost === null
+              ? "This strategy could not be priced, so there is nothing to carry up."
+              : strategy.problems[0] ?? ""
+          }
+          onClick={onCopy}
+        >
+          Copy to programme ↑
+        </Button>
+      </div>
     </div>
   );
 }
