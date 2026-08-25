@@ -258,9 +258,11 @@ export const TAB_FOR_READ: Record<string, TabId> = {
  *  and one screen has to be able to translate between them. Unknown kinds map to nothing rather
  *  than to a guess. */
 export const TAB_FOR_JOB: Record<string, TabId> = {
+  brain: "brain",
   ingest: "documents",
   review: "register",
   scope: "scope",
+  scope_split: "route",
   estimate: "price",
   // The bridge's whole-pack archive extract. It lands parts in Documents, exactly as an ingest
   // does. Absent before `/jobs/live` existed and harmless then — nothing looked a job's kind up

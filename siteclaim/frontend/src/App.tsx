@@ -29,7 +29,7 @@ import type {
 import { Button, Card, ErrorBanner, LayerBadge } from "./ui";
 import { StepIngest } from "./steps/StepIngest";
 import { StepShortlist } from "./steps/StepShortlist";
-import { StepDispatch } from "./steps/StepDispatch";
+import { StepDispatch, draftKey, splitDraftKey, type Draft } from "./steps/StepDispatch";
 import { StepLevel } from "./steps/StepLevel";
 import { StepRecommend } from "./steps/StepRecommend";
 import { IngestIndicator } from "./IngestProgress";
@@ -71,7 +71,7 @@ export default function App() {
   const [dispatch, setDispatch] = useState<DispatchSet | null>(null);
   // Human-edited enquiry drafts, keyed "trade:firmId" — they persist across the dispatch
   // pop-up being closed and reopened (the send carries exactly the edited text).
-  const [drafts, setDrafts] = useState<Record<string, { subject: string; body: string }>>({});
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   // Per-section leveling: one LevelledBid[] per sublet trade — a trade is only ever
   // levelled against its own bids (Prompt 1).
   const [levelledByTrade, setLevelledByTrade] = useState<Record<string, LevelledBid[]> | null>(null);
@@ -294,7 +294,15 @@ export default function App() {
 
   // Compose the enquiry drafts WITHOUT sending — the pop-up's review surface. The person
   // edits any draft; only the confirm writes the outbox.
-  const composeDrafts = () => {
+  const serialiseDrafts = (reviewed: Record<string, Draft>) =>
+    Object.entries(reviewed)
+      .map(([key, value]) => {
+        const [trade, firm_id] = splitDraftKey(key);
+        return { trade, firm_id, subject: value.subject, body: value.body };
+      })
+      .filter((o) => o.trade && o.firm_id && (approvals[o.trade] ?? []).includes(o.firm_id));
+
+  const composeDrafts = (reviewed: Record<string, Draft> = drafts) => {
     if (!shortlist || !sourceScope) return Promise.reject(new Error("nothing to compose"));
     return api.dispatch({
       shortlist,
@@ -302,30 +310,26 @@ export default function App() {
       scope: sourceScope,
       project_name: sourceScope.project_name,
       send: false,
+      draft_overrides: serialiseDrafts(reviewed),
     });
   };
 
   const editDraft = (trade: string, firmId: string, value: { subject: string; body: string }) =>
-    setDrafts((cur) => ({ ...cur, [`${trade}:${firmId}`]: value }));
+    setDrafts((cur) => ({ ...cur, [draftKey(trade, firmId)]: value }));
 
   const sendDispatch = () =>
     run(async () => {
       if (!shortlist || !sourceScope) return;
       // Only edits for currently-approved firms ride along; the outbox stores exactly
       // the edited text (a blank field keeps the composed value).
-      const draft_overrides = Object.entries(drafts)
-        .map(([key, value]) => {
-          const [trade, firm_id] = key.split(":");
-          return { trade, firm_id, subject: value.subject, body: value.body };
-        })
-        .filter((o) => (approvals[o.trade] ?? []).includes(o.firm_id));
       const result = await api.dispatch({
         shortlist,
         approvals,
         scope: sourceScope,
         project_name: sourceScope.project_name,
         send: true,
-        draft_overrides,
+        dry_run: true,
+        draft_overrides: serialiseDrafts(drafts),
       });
       setDispatch(result);
     });
@@ -334,21 +338,18 @@ export default function App() {
   // one Gmail draft each via the backend's Gmail API client. Same request the outbox confirm
   // builds — the edited draft text rides along in draft_overrides — but this writes Gmail drafts,
   // not the outbox. A Gmail failure returns per-firm `failed` reasons + a message, never a 500.
-  const prepareDrafts = (attachment_overrides: AttachmentOverride[] = []): Promise<DispatchDraftsResponse> => {
+  const prepareDrafts = (
+    attachment_overrides: AttachmentOverride[] = [],
+    reviewed: Record<string, Draft> = drafts,
+  ): Promise<DispatchDraftsResponse> => {
     if (!shortlist || !sourceScope) return Promise.reject(new Error("nothing to draft"));
-    const draft_overrides = Object.entries(drafts)
-      .map(([key, value]) => {
-        const [trade, firm_id] = key.split(":");
-        return { trade, firm_id, subject: value.subject, body: value.body };
-      })
-      .filter((o) => (approvals[o.trade] ?? []).includes(o.firm_id));
     return api.dispatchDrafts({
       shortlist,
       approvals,
       scope: sourceScope,
       project_name: sourceScope.project_name,
       send: false, // ignored by /dispatch/drafts; the field is required by the shared request type
-      draft_overrides,
+      draft_overrides: serialiseDrafts(reviewed),
       attachment_overrides, // the gate's remove/expand decisions, so the bundle matches the preview
     });
   };
@@ -448,7 +449,22 @@ export default function App() {
           : {
               ...r,
               line_items: r.line_items.map((l) =>
-                l.item_ref !== itemRef ? l : { ...l, rate, amount: rate == null ? null : l.qty * rate },
+                l.item_ref !== itemRef
+                  ? l
+                  : {
+                      ...l,
+                      rate,
+                      // A returned line can be a quantity/rate line, a stated amount-only lump,
+                      // or a rate-only schedule. Never coerce either nullable shape to HK$0.
+                      amount:
+                        rate == null
+                          ? l.rate == null
+                            ? l.amount
+                            : null
+                          : l.qty == null
+                            ? null
+                            : l.qty * rate,
+                    },
               ),
             },
       ),

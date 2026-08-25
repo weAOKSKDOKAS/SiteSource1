@@ -1,7 +1,7 @@
 """REVIEW stage 06 — cash-flow profile from payment terms + program.
 
 Bucket (mapping doc task 8): **Deterministic**. No AI call. From the extracted payment terms (retention
-%, assessment/claim lag) and the program duration (or the default when no programme was provided),
+%, assessment/claim lag), priced contract value and confirmed programme duration,
 compute a monthly high-level cash-flow profile: monthly claims, receipts lagged by the assessment
 period and reduced by retention, retention released at its trigger, and the running cumulative
 position. Pure math, reproducible.
@@ -28,12 +28,11 @@ from client_boq.models import (
 
 _NUMBER_RE = re.compile(r"(\d+(?:\.\d+)?)")
 
-# High-level defaults when a value cannot be read from the terms.
-DEFAULT_CONTRACT_VALUE = 1_000_000.0
-DEFAULT_MONTHS = 6              # assumed duration when no programme is provided
-DEFAULT_LAG_MONTHS = 1
-DEFAULT_RETENTION_PCT = 10.0
-DEFAULT_MARGIN = 0.10
+# There are intentionally no plausible business defaults. A million-dollar contract, six-month
+# programme, one-month lag and ten-percent retention produced a beautiful curve about a project
+# that did not exist. ``compute_cashflow`` still accepts explicit numbers; ``check_cashflow`` emits
+# an input-gap finding until the real tender/costing inputs exist.
+DEFAULT_MARGIN = 0.10  # explicit helper default only; check_cashflow never assumes it
 _BUSINESS_DAYS_PER_MONTH = 20
 
 
@@ -91,36 +90,65 @@ def compute_cashflow(
                            findings=findings, assumptions=assumptions)
 
 
-def _retention_pct(criteria_items: list[DepartureItem]) -> float:
+def _retention_pct(criteria_items: list[DepartureItem]) -> Optional[float]:
     for it in criteria_items:
         if it.criterion_id == "PS-04":
             n = _num(it.extracted_value)
             if n is not None:
                 return n
-    return DEFAULT_RETENTION_PCT
+    return None
 
 
-def _lag_months(criteria_items: list[DepartureItem]) -> int:
+def _lag_months(criteria_items: list[DepartureItem]) -> Optional[int]:
     for it in criteria_items:
         if it.criterion_id == "PS-01":
             n = _num(it.extracted_value)
             if n is not None:
                 return max(1, round(n / _BUSINESS_DAYS_PER_MONTH))
-    return DEFAULT_LAG_MONTHS
+    return None
 
 
 def check_cashflow(
     parsed: ParsedDocumentSet, summary: ContextSummary, criteria_items: list[DepartureItem],
-    *, program_months: Optional[int] = None,
+    *, program_months: Optional[int] = None, contract_value: Optional[float] = None,
+    margin: Optional[float] = None, release_month: Optional[int] = None,
 ) -> tuple[CashflowSection, list[DepartureItem]]:
-    """Derive the parameters from the extracted terms (retention from PS-04, lag from PS-01, duration
-    from the programme or the default) and compute the section. Returns the section plus any
-    verdict-needing line items (a working-capital finding becomes one candidate ``cashflow`` line)."""
-    months = program_months or DEFAULT_MONTHS
+    """Compute only from real inputs; otherwise surface one explicit input-gap register line."""
     lag = _lag_months(criteria_items)
     retention = _retention_pct(criteria_items)
-    release_month = months + lag + 1  # retention held to Final Certificate (after the works)
-    section = compute_cashflow(DEFAULT_CONTRACT_VALUE, months, lag, retention, release_month)
+    missing: list[str] = []
+    if contract_value is None or contract_value <= 0:
+        missing.append("priced contract value")
+    if program_months is None or program_months <= 0:
+        missing.append("confirmed programme duration")
+    if lag is None:
+        missing.append("certification/payment lag")
+    if retention is None:
+        missing.append("retention percentage")
+    if release_month is None or release_month <= 0:
+        missing.append("retention release timing")
+    if margin is None or not 0 <= margin < 1:
+        missing.append("approved cost margin")
+
+    if missing:
+        sentence = (
+            "Cash flow was not calculated because the following real inputs are missing: "
+            + ", ".join(missing)
+            + ". Complete costing/programme and the payment-term review; no placeholder curve was used."
+        )
+        section = CashflowSection(
+            points=[], negative_periods=[], working_capital_peak=None,
+            findings=[sentence], assumptions=[],
+        )
+        return section, [DepartureItem(
+            clause="", source=SOURCE_CASHFLOW, kind="input_missing", status=STATUS_CANDIDATE,
+            clause_area="Cash-flow inputs", rationale=sentence,
+            proposed_position="Complete and approve the missing inputs before relying on cash-flow exposure.",
+        )]
+
+    section = compute_cashflow(
+        contract_value, program_months, lag, retention, release_month, margin,
+    )
 
     lines: list[DepartureItem] = []
     if section.negative_periods:

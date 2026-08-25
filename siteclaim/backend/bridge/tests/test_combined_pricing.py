@@ -110,6 +110,21 @@ def test_no_routing_at_all_is_simply_the_priced_bill():
     assert any("whole bill reads self-perform" in n for n in result.notes)
 
 
+def test_a_split_without_route_decisions_keeps_the_whole_priced_bill():
+    """A split describes possible packages; it is not itself a route decision."""
+    result = combine.compose(
+        SET,
+        priced_rows=_priced(**{"1.1": 100.0, "2.1": 40.0}),
+        units=_units(**{"gi:1": ["1.1"], "gi:2": ["2.1"]}),
+        sublet_packages=[], self_perform_packages=[], awards=[],
+    )
+
+    assert result.routed is False
+    assert result.self_perform_total == pytest.approx(140.0)
+    assert result.combined_total == pytest.approx(140.0)
+    assert result.gaps == []
+
+
 def test_fork_fives_questions_ride_on_every_payload():
     result = combine.compose(SET, priced_rows=[], units=[], sublet_packages=[],
                              self_perform_packages=[], awards=[])
@@ -203,8 +218,10 @@ def test_combined_pricing_reads_the_real_stores(tmp_path, monkeypatch):
     result = combine.combined_pricing(SET)
     sublet = next(l for l in result.lines if l.package_key == "gi:2")
 
-    assert sublet.amount == 777.0 and sublet.firm_name == "Sun Fat Drilling"
-    assert result.sublet_total == pytest.approx(777.0)
+    assert sublet.amount is None and sublet.firm_name == "Sun Fat Drilling"
+    assert result.sublet_total is None
+    assert any("stale/unverified award" in gap for gap in result.gaps), \
+        "a legacy aggregate award is comparison history, not final BQ money"
     assert any("no priced bill" in n for n in result.notes), \
         "no bill imported: the self-perform side says so instead of pretending"
 
@@ -220,7 +237,8 @@ def test_the_endpoint_serves_the_composition(tmp_path, monkeypatch):
     award.record_award(SET, "gi:2", "f1", "Sun Fat", 500.0)
 
     body = client.get(f"/bridge/{SET}/combined-pricing").json()
-    assert body["sublet_total"] == 500.0
+    assert body["sublet_total"] is None
+    assert any("stale/unverified award" in gap for gap in body["gaps"])
     assert body["open_questions"], "fork 5 rides on the wire"
 
     posted = client.post(f"/bridge/{SET}/award", json={

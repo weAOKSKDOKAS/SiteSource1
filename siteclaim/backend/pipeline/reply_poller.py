@@ -29,6 +29,7 @@ import json
 import os
 import re
 import threading
+import uuid
 from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +52,7 @@ ProcessReply = Callable[[str, list[tuple[str, bytes]]], str]
 
 # Poller state for the status surface: read by /integrations/gmail, written under a lock here.
 _STATE_LOCK = threading.Lock()
+_PROCESSED_LOCK = threading.RLock()
 STATE: dict = {
     "last_poll_at": None,   # ISO-8601 of the last completed poll (successful or not)
     "last_error": "",       # "" when the last poll succeeded
@@ -95,9 +97,8 @@ def polling_enabled() -> bool:
     Two things still force it off, and both are about not making noise nobody asked for:
 
     * DEMO_MODE, absolutely — the demo and the test suite stay offline, no Gmail import, no task.
-    * NO CREDENTIAL. An unconfigured install must not poll or log errors in a loop; there is
-      nothing to poll and every tick would be a failure. `credentials_configured()` reads env vars
-      only — no network, no token file — so this stays cheap enough for a startup check.
+    * NO USABLE TOKEN/LIBRARY. An unconfigured or broken install must not poll and log the same
+      guaranteed failure forever. ``token_state`` is file/import-only and opens no network.
 
     What makes default-on safe is the self-ingest guard (`X-SiteSource-Outbound`, see
     `poll_once`), not the default itself.
@@ -115,7 +116,8 @@ def polling_enabled() -> bool:
     # libs still answers this without touching them.
     from pipeline import gmail_client
 
-    return gmail_client.credentials_configured()
+    token, _detail = gmail_client.token_state()
+    return gmail_client.credentials_configured() and token in ("valid", "refreshable")
 
 
 def poll_seconds() -> int:
@@ -138,21 +140,25 @@ def _processed_path(ws: Workspace) -> Path:
 
 def load_processed(ws: Workspace) -> dict:
     """``{message_id: {ref, status, at}}`` — every Gmail message already handled."""
-    path = _processed_path(ws)
-    if not path.is_file():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    with _PROCESSED_LOCK:
+        path = _processed_path(ws)
+        if not path.is_file():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
 
 
 def mark_processed(ws: Workspace, message_id: str, *, ref: str, status: str) -> None:
-    processed = load_processed(ws)
-    processed[message_id] = {"ref": ref, "status": status, "at": _now_iso()}
-    path = _processed_path(ws)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(processed, indent=2), encoding="utf-8")
+    with _PROCESSED_LOCK:
+        processed = load_processed(ws)
+        processed[message_id] = {"ref": ref, "status": status, "at": _now_iso()}
+        path = _processed_path(ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pending = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        pending.write_text(json.dumps(processed, indent=2), encoding="utf-8")
+        pending.replace(path)
 
 
 @lru_cache(maxsize=8)

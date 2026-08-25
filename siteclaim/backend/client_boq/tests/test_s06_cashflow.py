@@ -27,7 +27,7 @@ def test_compute_cashflow_no_lag_no_retention_stays_non_negative() -> None:
     assert s.working_capital_peak == 0.0
 
 
-def test_check_cashflow_derives_terms_and_emits_working_capital_line() -> None:
+def test_check_cashflow_refuses_to_invent_the_project_value_or_programme() -> None:
     parsed = ingest_review_documents([], "demo")
     # Terms the derivation reads: retention from PS-04, assessment lag from PS-01.
     items = [
@@ -35,7 +35,9 @@ def test_check_cashflow_derives_terms_and_emits_working_capital_line() -> None:
         DepartureItem(criterion_id="PS-01", extracted_value="Assessment within 30 business days"),
     ]
     section, lines = check_cashflow(parsed, ContextSummary(), items)
-    assert section.negative_periods                    # held retention + lag → negative months
-    assert section.assumptions                         # the parameters are disclosed
-    wc = [l for l in lines if l.kind == "working_capital"]
-    assert wc and wc[0].source == SOURCE_CASHFLOW      # verdict-needing finding → a tagged line item
+    assert section.points == [] and section.working_capital_peak is None
+    assert section.assumptions == []                    # no fabricated million-dollar/six-month basis
+    gaps = [l for l in lines if l.kind == "input_missing"]
+    assert gaps and gaps[0].source == SOURCE_CASHFLOW
+    assert "priced contract value" in gaps[0].rationale
+    assert "confirmed programme duration" in gaps[0].rationale

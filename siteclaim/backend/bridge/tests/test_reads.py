@@ -118,13 +118,14 @@ def test_decisions_read_back_in_the_same_shape_confirm_returns(client, analysed)
     }
 
 
-def test_a_confirmed_route_shows_on_the_proposal_read_as_still_advisory(client, analysed):
-    # The bridge records decisions in its OWN table and is not the writer of package_routes'
-    # chosen_route, so the proposal read keeps showing the recommendation as advisory.
+def test_a_confirmed_route_shows_on_the_proposal_read_as_the_recorded_choice(client, analysed):
+    # The proposal remains advisory, but its `chosen_route` is the human's canonical recorded
+    # choice so Project and Sourcing cannot show contradictory route state.
     decisions.confirm_routes(analysed, {"electrical": "sublet"})
     body = client.get(f"/bridge/{analysed}/route/proposal").json()
 
-    assert all(p["chosen_route"] is None for p in body["packages"])
+    by_key = {package["package_key"]: package["chosen_route"] for package in body["packages"]}
+    assert by_key["electrical"] == "sublet"
     assert client.get(f"/bridge/{analysed}/route/decisions").json()["sublet_packages"] == ["electrical"]
 
 

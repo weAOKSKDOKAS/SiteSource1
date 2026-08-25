@@ -142,6 +142,17 @@ class TestThroughTheEngine:
                 f"{BASE}/boq/import", data={"set_id": SET},
                 files={"file": (path.name, fh.read(), "application/vnd.ms-excel")},
             ).status_code == 200
+        schedule = client.post(
+            f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"},
+            json={"set_id": SET, "confirm": True, "schedule": {
+                "set_id": SET,
+                "stations": [
+                    {"station": "A1", "soil_m": 20.0, "length_m": 20.0},
+                    {"station": "A2", "soil_m": 20.0, "length_m": 20.0},
+                ],
+            }},
+        )
+        assert schedule.status_code == 200, schedule.text
 
     def _platform_group(self, client, cost=120_000.0):
         assert client.post(

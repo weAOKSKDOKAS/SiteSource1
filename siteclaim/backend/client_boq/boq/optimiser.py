@@ -43,6 +43,7 @@ class RigOption(BaseModel):
     """One rig count, priced."""
 
     n: int
+    mobilisations: int = 0
     duration_work_days: float = 0.0
     duration_calendar_days: float = 0.0
     gfts: int = 0
@@ -131,12 +132,7 @@ def optimise(programme: Programme, model: CostingModel, *, n_max: int = N_MAX) -
 
     gft_ratio = model.value("gft_ratio", 6.0) or 6.0
     site_teams = model.value("site_count", 1.0) * model.value("site_team_per_site", 1.0)
-    rig_day = model.cost_per_rig_day()
-    team_day = model.cost_per_contract_day()
     gft_day = model.cost_per_gft_day()
-    calendar_ratio = model.value("calendar_to_work_day", 1.0) or 1.0
-    available = programme.work_days_available_per_rig
-
     mob, mob_note = mob_cost_per_rig(model)
     prelim_day, prelim_note = prelims_per_day(model)
     curve.gft_ratio, curve.site_teams = gft_ratio, site_teams
@@ -150,28 +146,7 @@ def optimise(programme: Programme, model: CostingModel, *, n_max: int = N_MAX) -
             curve.notes.append(note)
 
     for n in range(1, n_max + 1):
-        duration = programme.work_days / n
-        calendar = duration * calendar_ratio
-        gfts = math.ceil(n / gft_ratio)
-        option = RigOption(
-            n=n,
-            duration_work_days=duration,
-            duration_calendar_days=calendar,
-            gfts=gfts,
-            site_teams=site_teams,
-            rig_cost=rig_day * programme.work_days,          # n × rig_day × (work_days/n)
-            gft_cost=gfts * gft_day * duration,
-            site_team_cost=site_teams * team_day * duration,
-            mob_cost=mob * n,
-            prelim_cost=prelim_day * calendar,
-            feasible=(available > 0 and duration <= available),
-        )
-        option.total_cost = (option.rig_cost + option.gft_cost + option.site_team_cost
-                             + option.mob_cost + option.prelim_cost)
-        if not option.feasible:
-            option.note = (f"{duration:,.0f} work-days per rig does not fit the "
-                           f"{available:,.0f} available in the contract period")
-        curve.options.append(option)
+        curve.options.append(option_for(programme, model, n, n))
 
     feasible = [o for o in curve.options if o.feasible]
     if feasible:
@@ -188,3 +163,43 @@ def optimise(programme: Programme, model: CostingModel, *, n_max: int = N_MAX) -
             f"no rig count up to {n_max} fits the contract period — the programme does not fit "
             f"the time allowed, which is a finding in its own right, not a pricing input")
     return curve
+
+
+def option_for(programme: Programme, model: CostingModel, rigs: int,
+               mobilisations: Optional[int] = None) -> RigOption:
+    """Price one execution choice using the same arithmetic as the comparison curve."""
+    rigs = max(1, int(rigs))
+    mobilisations = rigs if mobilisations is None else max(0, int(mobilisations))
+    duration = programme.work_days / rigs if programme.work_days else 0.0
+    calendar_ratio = model.value("calendar_to_work_day", 1.0) or 1.0
+    calendar = duration * calendar_ratio
+    gft_ratio = model.value("gft_ratio", 6.0) or 6.0
+    gfts = math.ceil(rigs / gft_ratio)
+    site_teams = model.value("site_count", 1.0) * model.value("site_team_per_site", 1.0)
+    mob, _ = mob_cost_per_rig(model)
+    prelim_day, _ = prelims_per_day(model)
+    available = programme.work_days_available_per_rig
+    option = RigOption(
+        n=rigs,
+        mobilisations=mobilisations,
+        duration_work_days=duration,
+        duration_calendar_days=calendar,
+        gfts=gfts,
+        site_teams=site_teams,
+        rig_cost=model.cost_per_rig_day() * programme.work_days,
+        gft_cost=gfts * model.cost_per_gft_day() * duration,
+        site_team_cost=site_teams * model.cost_per_contract_day() * duration,
+        mob_cost=mob * mobilisations,
+        prelim_cost=prelim_day * calendar,
+        feasible=(available > 0 and duration <= available),
+    )
+    option.total_cost = (
+        option.rig_cost + option.gft_cost + option.site_team_cost
+        + option.mob_cost + option.prelim_cost
+    )
+    if not option.feasible:
+        option.note = (
+            f"{duration:,.0f} work-days per rig does not fit the "
+            f"{available:,.0f} available in the contract period"
+        )
+    return option

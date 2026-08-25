@@ -155,7 +155,10 @@ class TestItStillCalculates:
         # Find the soil drilling row by its description, then walk its columns.
         row = next(cell.row for r in ws.iter_rows() for cell in r
                    if cell.value == "2.4")
-        assert formulas[f"G{row}"].startswith("=IF(ISNUMBER(")     # direct cost
+        assert formulas[f"N{row}"].startswith("=IF(ISNUMBER(")     # base direct cost
+        assert formulas[f"Q{row}"] == f"=SUM(N{row}:P{row})"        # adjusted direct cost
+        assert formulas[f"G{row}"] == f"=Q{row}"                    # authoritative direct cost
+        assert formulas[f"F{row}"].startswith("=IF(ISNUMBER(")      # adjusted cost basis
         assert formulas[f"H{row}"].startswith("='04 Item Buildup'")  # selling factor
         assert formulas[f"I{row}"] == f"=F{row}*H{row}"             # raw rate
         assert "ROUND(" in formulas[f"J{row}"]                       # rounded proposal
@@ -164,7 +167,7 @@ class TestItStillCalculates:
     def test_the_cost_basis_links_back_to_the_buildup(self, book):
         ws = book["05 BQ Priced"]
         row = next(cell.row for r in ws.iter_rows() for cell in r if cell.value == "2.4")
-        assert _formulas(ws)[f"F{row}"].startswith("='04 Item Buildup'")
+        assert "'04 Item Buildup'" in _formulas(ws)[f"N{row}"]
 
     def test_the_bill_total_sums_the_amount_column(self, book):
         assert any(f.startswith("=SUM(L") for f in _formulas(book["05 BQ Priced"]).values())

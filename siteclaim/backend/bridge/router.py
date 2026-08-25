@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/bridge", tags=["bridge"])
@@ -40,6 +40,7 @@ class FinalApprovalRequest(BaseModel):
     verdict: str                              # 'approve' | 'revise'
     rationale: str = ""                       # required for 'revise' — what to correct
     approved_by: str = "operator"
+    price_revision_id: str = ""               # exact immutable final BQ being signed
 
 
 class BidConfirmRequest(BaseModel):
@@ -56,12 +57,24 @@ class SubmitRequest(BaseModel):
     submitted_by: str = "operator"
 
 
+class SubmissionDraftRequest(BaseModel):
+    price_revision_id: str = ""
+    to: str
+    subject: str = ""
+    body: str = ""
+    created_by: str = "operator"
+
+
 class AwardRequest(BaseModel):
     package_key: str
     firm_id: str
-    firm_name: str = ""
-    total: Optional[float] = None             # the levelled total of the chosen return
+    comparison_fingerprint: str = ""          # package comparison the human actually reviewed
     decided_by: str = "operator"
+
+
+class FinalPricingBuildRequest(BaseModel):
+    rev: Optional[int] = None
+    created_by: str = "operator"
 
 
 class OutcomeRequest(BaseModel):
@@ -99,8 +112,19 @@ def get_bq_candidates(set_id: str) -> dict:
 def post_bq_part(set_id: str, req: ConfirmBillPartsRequest) -> dict:
     """The human confirms which part(s) are the bill — the gate before any priced row exists."""
     from bridge import parts
+    from client_boq import jobs
 
     try:
+        live = jobs.JOBS.live_for("scope_split", set_id)
+        if live:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The priced-bill split is still running (job {live}). Stop it or wait for it "
+                    "to finish before changing the bill; otherwise the old bill could overwrite "
+                    "the new basis when its worker completes."
+                ),
+            )
         return parts.confirm_bill_parts(set_id, req.part_ids, confirmed_by=req.confirmed_by)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -323,9 +347,8 @@ def get_route_decisions(set_id: str) -> dict:
 def post_route_confirm(set_id: str, req: ConfirmBridgeRoutesRequest) -> dict:
     """The Layer-4 gate: record the human's routes. Seeds no estimate on either side.
 
-    The procurement ``/route/confirm`` is not called and not changed: it seeds only when a
-    ``scope`` is supplied, so it keeps working exactly as it does today and stays the sole writer
-    of ``package_routes.chosen_route``.
+    The bridge writes the shared package decision and its compatibility audit row atomically; it
+    does not call procurement's endpoint or seed estimates.
     """
     from bridge import decisions
 
@@ -359,14 +382,19 @@ def get_bid(set_id: str) -> dict:
 
 
 @router.post("/{set_id}/bid/confirm")
-def post_bid_confirm(set_id: str, req: BidConfirmRequest) -> dict:
+def post_bid_confirm(
+    set_id: str,
+    req: BidConfirmRequest,
+    actor: str = Header(default="", alias="X-CBOQ-Actor"),
+) -> dict:
     """Record the human's bid/no-bid verdict. Mirrors ``/route/confirm`` and ``/final-approval``:
     the verdict is the human's, recorded and nothing else. ``no_bid`` and ``clarify`` must say why."""
     from bridge import bid
 
     try:
+        decided_by = actor.strip() or req.decided_by
         return bid.confirm_bid(set_id, req.verdict, req.rationale, req.factors,
-                               decided_by=req.decided_by)
+                               decided_by=decided_by)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -382,7 +410,8 @@ def post_final_approval(set_id: str, req: FinalApprovalRequest) -> dict:
 
     try:
         return submission.confirm_final_approval(
-            set_id, req.verdict, req.rationale, approved_by=req.approved_by)
+            set_id, req.verdict, req.rationale, approved_by=req.approved_by,
+            price_revision_id=req.price_revision_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -418,15 +447,49 @@ def get_submission(set_id: str) -> dict:
 # ---------------------------------------------------------------------------
 @router.post("/{set_id}/award")
 def post_award(set_id: str, req: AwardRequest) -> dict:
-    """Record which firm won a sublet package, at what levelled total. The award is the human's;
-    a package routed self-perform refuses (400) — the double-count front door."""
+    """Freeze a server-resolved active return. Browser-supplied money is never accepted."""
     from bridge import award
 
     try:
-        return award.record_award(set_id, req.package_key, req.firm_id, req.firm_name,
-                                  req.total, decided_by=req.decided_by)
+        return award.record_active_award(
+            set_id, req.package_key, req.firm_id,
+            comparison_fingerprint=req.comparison_fingerprint,
+            decided_by=req.decided_by,
+        )
+    except award.StaleComparison as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{set_id}/submission/draft")
+def post_submission_draft(set_id: str, req: SubmissionDraftRequest) -> dict:
+    """Create a reversible Gmail draft of the exact approved revision. Never sends or submits."""
+    from bridge import submission
+    from pipeline.gmail_client import GmailUnavailable
+
+    try:
+        return submission.create_submission_draft(
+            set_id, revision_id=req.price_revision_id, to=req.to, subject=req.subject,
+            body=req.body, created_by=req.created_by)
+    except submission.NotApproved as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except GmailUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(f"{exc} The exact approved draft remains in the local outbox and can be "
+                    "retried without rebuilding it."),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/{set_id}/submission/drafts")
+def get_submission_drafts(set_id: str) -> dict:
+    from bridge import submission
+
+    drafts = submission.load_submission_drafts(set_id)
+    return {"set_id": set_id, "drafts": drafts, "count": len(drafts)}
 
 
 @router.delete("/{set_id}/award/{package_key}")
@@ -445,6 +508,14 @@ def get_awards(set_id: str) -> dict:
     return {"set_id": set_id, "awards": award.load_awards(set_id)}
 
 
+@router.get("/{set_id}/awards/history")
+def get_award_history(set_id: str, package_key: str = "") -> dict:
+    from bridge import award
+
+    history = award.load_award_revisions(set_id, package_key)
+    return {"set_id": set_id, "package_key": package_key, "history": history}
+
+
 @router.get("/{set_id}/combined-pricing")
 def get_combined_pricing(set_id: str, rev: Optional[int] = None) -> dict:
     """One tender total from both engines — self-perform priced bill + awarded sublet packages —
@@ -456,6 +527,89 @@ def get_combined_pricing(set_id: str, rev: Optional[int] = None) -> dict:
         return combine.combined_pricing(set_id, rev).model_dump()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# The authoritative item-by-item final BQ
+# ---------------------------------------------------------------------------
+@router.get("/{set_id}/final-pricing")
+def get_final_pricing(set_id: str, rev: Optional[int] = None) -> dict:
+    from bridge import final_pricing
+
+    try:
+        return final_pricing.state(set_id, rev)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/{set_id}/final-pricing/build")
+def post_final_pricing(set_id: str, req: FinalPricingBuildRequest) -> dict:
+    """Freeze a traceable revision. Identical inputs return the existing revision."""
+    from bridge import final_pricing
+
+    try:
+        return final_pricing.persist_current(
+            set_id, req.rev, created_by=(req.created_by or "operator").strip())
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/{set_id}/final-pricing/revisions")
+def get_final_pricing_revisions(set_id: str) -> dict:
+    from bridge import final_pricing
+
+    saved = final_pricing.revisions(set_id)
+    return {"set_id": set_id, "revisions": saved, "count": len(saved)}
+
+
+@router.get("/{set_id}/final-pricing/{revision_id}")
+def get_final_pricing_revision(set_id: str, revision_id: str) -> dict:
+    from bridge import final_pricing
+
+    saved = final_pricing.load_revision(set_id, revision_id)
+    if saved is None:
+        raise HTTPException(status_code=404, detail=f"No final price revision {revision_id!r}.")
+    return saved
+
+
+@router.get("/{set_id}/final-pricing/{revision_id}/offer.md")
+def get_final_offer(set_id: str, revision_id: str) -> Response:
+    from bridge import final_pricing
+
+    saved = final_pricing.load_revision(set_id, revision_id)
+    if saved is None:
+        raise HTTPException(status_code=404, detail=f"No final price revision {revision_id!r}.")
+    return Response(
+        content=final_pricing.offer_markdown(saved), media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{set_id}-{revision_id}-offer.md"'},
+    )
+
+
+@router.get("/{set_id}/final-pricing/{revision_id}/workbook.xlsx")
+def get_final_pricing_workbook(
+    set_id: str, revision_id: str, audience: str = "client",
+) -> Response:
+    from bridge import final_pricing
+
+    saved = final_pricing.load_revision(set_id, revision_id)
+    if saved is None:
+        raise HTTPException(status_code=404, detail=f"No final price revision {revision_id!r}.")
+    try:
+        data = final_pricing.workbook_bytes(saved, audience=audience)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition":
+                f'attachment; filename="{set_id}-{revision_id}-{audience}-final-bq.xlsx"'
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

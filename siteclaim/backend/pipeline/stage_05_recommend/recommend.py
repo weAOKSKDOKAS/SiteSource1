@@ -1,6 +1,6 @@
 """Stage 05 — recommend: LevelledBids + the database -> Recommendation.
 
-Layer 1 ranks firms by ``corrected_total`` but reads each against the database: the
+Layer 1 ranks firms by the normalized common-scope comparison but reads each against the database: the
 risk flags adjudicated from the firm's profile, the bid distribution across the
 levelled bids, and the historical pricing band for the trade. **A firm with a fatal
 flag is ``recommended_against`` regardless of price**; ``recommended_firm_id`` is the
@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from db import store
 from pipeline.llm_client import LLMClient, demo_mode
-from rules_engine.ranking import rank_by_total
+from rules_engine.ranking import comparison_total, rank_by_total
 from rules_engine.risk_scoring import score_firm
 from rules_engine.taxonomy import base_trade
 from schemas.models import (
@@ -93,6 +93,8 @@ def recommend(
                 firm_id=b.firm_id,
                 firm_name=b.firm_name,
                 corrected_total=b.corrected_total,
+                evaluated_total=b.evaluated_total,
+                normalized_total=b.normalized_total,
                 risk_flags=score_firm(profile) if (profile := store.firm_profile(conn, b.firm_id)) else [],
             )
             for b in priced  # ONLY valid priced bids enter the ranking — order unchanged for them
@@ -104,7 +106,8 @@ def recommend(
         # bid carries a positive total (a genuinely rate-only tender) does a zero-total clean bid
         # stand as the recommendation.
         recommended_id = next(
-            (r.firm_id for r in ranked if not r.recommended_against and r.corrected_total > 0), None,
+            (r.firm_id for r in ranked if not r.recommended_against
+             and comparison_total(r) > 0), None,
         ) or next((r.firm_id for r in ranked if not r.recommended_against), None)
         # Invalid returns are surfaced AFTER the ranked list (never sorted with valid bids, never
         # awardable at HK$0), each marked with why it did not qualify.
@@ -112,6 +115,7 @@ def recommend(
         for b in invalid:
             ranked.append(RankedFirm(
                 firm_id=b.firm_id, firm_name=b.firm_name, corrected_total=b.corrected_total,
+                evaluated_total=b.evaluated_total, normalized_total=b.normalized_total,
                 no_priced_coverage=True,
                 reason=f"return did not cover this scope — {_priced_item_count(b)}{denom} items priced",
             ))
@@ -128,7 +132,10 @@ def recommend(
         else None
     )
     bid_distribution = [  # priced bids only — never an HK$0 non-bid point on the chart
-        BidDistributionPoint(firm_name=b.firm_name, corrected_total=b.corrected_total) for b in priced
+        BidDistributionPoint(
+            firm_name=b.firm_name, corrected_total=b.corrected_total,
+            evaluated_total=b.evaluated_total, normalized_total=b.normalized_total,
+        ) for b in priced
     ]
     rationale = _narrate(
         ranked, recommended_id, trade, historical_band, demo_fixture, client or LLMClient(),
@@ -169,7 +176,8 @@ def _narrate(ranked, recommended_id, trade, band, demo_fixture, client, *, await
 
 def _narrate_prompt(ranked, recommended_id, trade, band) -> str:
     lines = [
-        f"- {r.firm_name} ({r.firm_id}): HK${r.corrected_total:,.0f}"
+        f"- {r.firm_name} ({r.firm_id}): HK$"
+        f"{comparison_total(r):,.0f}"
         + (f" — RECOMMENDED AGAINST: {r.reason}" if r.recommended_against else "")
         for r in ranked
     ]
@@ -188,16 +196,20 @@ def _template_rationale(ranked, recommended_id, trade, band) -> str:
     if rec is not None:
         parts.append(
             f"For the {label} package we recommend {rec.firm_name} ({rec.firm_id}) at "
-            f"HK${rec.corrected_total:,.0f} — the lowest-priced firm carrying no fatal risk flag."
+            f"HK${comparison_total(rec):,.0f} "
+            "on the tender's common quantity/scope basis — the lowest-priced firm carrying no "
+            "fatal risk flag."
         )
         if band is not None:
-            where = "within" if band.low <= rec.corrected_total <= band.high else "outside"
-            near = "near the median" if abs(rec.corrected_total - band.median) <= (band.high - band.low) * 0.25 else ""
+            evaluated = comparison_total(rec)
+            where = "within" if band.low <= evaluated <= band.high else "outside"
+            near = "near the median" if abs(evaluated - band.median) <= (band.high - band.low) * 0.25 else ""
             parts.append(
                 f"The chosen price sits {where} the historical band "
                 f"(HK${band.low:,.0f}–HK${band.high:,.0f}; median HK${band.median:,.0f}){', ' + near if near else ''}."
             )
     for r in ranked:
         if r.recommended_against:
-            parts.append(f"We recommend against {r.firm_name} ({r.firm_id}) despite its price of HK${r.corrected_total:,.0f}: {r.reason}")
+            evaluated = comparison_total(r)
+            parts.append(f"We recommend against {r.firm_name} ({r.firm_id}) despite its evaluated price of HK${evaluated:,.0f}: {r.reason}")
     return " ".join(parts)

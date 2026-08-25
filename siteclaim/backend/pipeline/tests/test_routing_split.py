@@ -62,6 +62,41 @@ def test_single_section_package_stays_whole():
     assert len(units) == 1 and units[0]["package_key"] == "electrical" and ":" not in units[0]["package_key"]
 
 
+def test_a_large_single_section_package_does_not_change_identity_at_item_61():
+    items = [SorItem(item_ref=f"H-{n}", section="H") for n in range(61)]
+    scope = ScopePackages(packages=[TradeWorkPackage(
+        trade="field_installations", scope_summary="Section H", sor_items=items,
+        sections=[SectionMeta(code="H", title="FIELD INSTALLATIONS", item_count=len(items))],
+    )])
+
+    units = route_units(scope)
+
+    assert [unit["package_key"] for unit in units] == ["field_installations"]
+    assert len(units[0]["package"].sor_items) == 61
+
+
+def test_sectionless_lines_in_a_split_are_held_in_an_explicit_review_unit():
+    items = [
+        SorItem(item_ref="G1", section="G"),
+        SorItem(item_ref="H1", section="H"),
+        SorItem(item_ref="PRELIM", section=""),
+    ]
+    scope = ScopePackages(packages=[TradeWorkPackage(
+        trade="ground_investigation", scope_summary="GI", sor_items=items,
+        sections=[SectionMeta(code="G", item_count=1), SectionMeta(code="H", item_count=1)],
+    )])
+
+    units = route_units(scope, split_keys={"ground_investigation"})
+
+    assert {unit["package_key"] for unit in units} == {
+        "ground_investigation:G",
+        "ground_investigation:H",
+        "ground_investigation:__unallocated__",
+    }
+    held = next(unit for unit in units if unit["section"] == "__unallocated__")
+    assert [item.item_ref for item in held["package"].sor_items] == ["PRELIM"]
+
+
 def test_demo_ingest_never_splits():
     case = client.get("/demo/golden").json()
     scope = client.post("/ingest", json={"tender": case["tender"]}).json()

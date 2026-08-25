@@ -147,6 +147,40 @@ def test_reconfirming_replaces_rather_than_accumulates(make_set, part_spec):
         conn.close()
 
 
+def test_changing_the_confirmed_bill_invalidates_the_persisted_split(make_set, part_spec):
+    from bridge import scope as scope_mod
+    from schemas.models import ScopePackages, SorItem, TradeWorkPackage
+
+    make_set("ge-2026-14", "GE/2026/14", [
+        part_spec(1, "BQ", "Bills of Quantities", "pricing"),
+        part_spec(2, "DW", "Daywork Schedule", "pricing"),
+    ])
+    parts.confirm_bill_parts("ge-2026-14", ["01-bq"])
+    scope_mod.save_scope("ge-2026-14", ScopePackages(packages=[TradeWorkPackage(
+        trade="electrical", scope_summary="Electrical", sor_items=[SorItem(item_ref="E1")],
+    )]))
+    assert scope_mod.load_scope("ge-2026-14") is not None
+
+    parts.confirm_bill_parts("ge-2026-14", ["02-dw"])
+
+    assert scope_mod.load_scope("ge-2026-14") is None
+
+
+def test_reconfirming_the_same_bill_keeps_the_current_split(make_set, part_spec):
+    from bridge import scope as scope_mod
+    from schemas.models import ScopePackages, SorItem, TradeWorkPackage
+
+    _one_pricing_set(make_set, part_spec)
+    parts.confirm_bill_parts("ge-2026-14", ["02-sr"])
+    scope_mod.save_scope("ge-2026-14", ScopePackages(packages=[TradeWorkPackage(
+        trade="electrical", scope_summary="Electrical", sor_items=[SorItem(item_ref="E1")],
+    )]))
+
+    parts.confirm_bill_parts("ge-2026-14", ["02-sr"])
+
+    assert scope_mod.load_scope("ge-2026-14") is not None
+
+
 def test_confirming_registers_the_umbrella_and_writes_no_client_boq_row(make_set, part_spec):
     _one_pricing_set(make_set, part_spec)
     conn = bridge_conn()

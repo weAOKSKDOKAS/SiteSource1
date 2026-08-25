@@ -496,8 +496,14 @@ def receive_document(
     }
 
 
-def apply_document(set_id: str, doc_id: str, mappings: list[tuple[str, str]],
-                   *, progress_cb: Progress = None) -> list[PartSpec]:
+def apply_document(
+    set_id: str,
+    doc_id: str,
+    mappings: list[tuple[str, str]],
+    *,
+    actor: str = "",
+    progress_cb: Progress = None,
+) -> tuple[list[PartSpec], list[int], list[str]]:
     """Commit an approved mapping: cut each replacement in as a NEW revision of its part.
 
     Nothing is overwritten. Rev 0 survives Rev 1, so the history stays readable and a superseded
@@ -522,13 +528,35 @@ def apply_document(set_id: str, doc_id: str, mappings: list[tuple[str, str]],
     docs = ws.docs_dir(name)
     out_root = store.parts_dir(ws, name)
 
+    # Validate the whole human mapping before creating the first revision. Silently skipping a typo
+    # made the response look like an addendum had been accepted while only part of it was applied.
+    unknown_parts = sorted({part_id for _filename, part_id in mappings if part_id not in held})
+    missing_files = sorted({filename for filename, _part_id in mappings if not (docs / filename).is_file()})
+    duplicate_parts = sorted({p for p in {part for _f, part in mappings}
+                              if sum(1 for _f, part in mappings if part == p) > 1})
+    duplicate_files = sorted({f for f in {name for name, _p in mappings}
+                              if sum(1 for name, _p in mappings if name == f) > 1})
+    problems: list[str] = []
+    if unknown_parts:
+        problems.append(f"unknown held part(s): {unknown_parts}")
+    if missing_files:
+        problems.append(f"replacement file(s) not found: {missing_files}")
+    if duplicate_parts:
+        problems.append(f"more than one replacement mapped to part(s): {duplicate_parts}")
+    if duplicate_files:
+        problems.append(f"replacement file(s) mapped more than once: {duplicate_files}")
+    if problems:
+        raise ValueError("The approved change mapping is invalid — " + "; ".join(problems))
+
     _note(progress_cb, "revising")
     applied: list[PartSpec] = []
     for filename, part_id in mappings:
         spec = held.get(part_id)
         source = docs / filename
+        # The complete mapping was validated above; these cannot now be absent without a concurrent
+        # filesystem change, which should fail loudly rather than produce a partial acceptance.
         if spec is None or not source.is_file():
-            continue
+            raise ValueError(f"Replacement {filename!r} or held part {part_id!r} disappeared while applying.")
         data = source.read_bytes()
         pages = _page_count(data)
 
@@ -588,6 +616,20 @@ def apply_document(set_id: str, doc_id: str, mappings: list[tuple[str, str]],
         overtaken = store.overtake_rfis_for_parts(
             conn, set_id, revised_ids, document["ref"] or document["filename"] or doc_id,
         )
+    finally:
+        conn.close()
+
+    # Accepting a document changes the review basis even when it is only a covering letter and
+    # creates zero replacement revisions. Re-open the raw gate unconditionally; the old approval
+    # and its hash stay in history only through downstream audit records, never as a live sign-off.
+    conn = store.get_conn()
+    try:
+        store.mark_document_applied(conn, set_id, doc_id, actor, commit=False)
+        store.set_review_approved(conn, set_id, False, commit=False)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

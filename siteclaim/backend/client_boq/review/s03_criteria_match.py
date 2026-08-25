@@ -80,11 +80,23 @@ def _propose(parsed: ParsedDocumentSet, summary: ContextSummary, library: Criter
     )
 
 
-def _item_from_proposal(p: DepartureProposal, library: CriteriaLibrary) -> DepartureItem:
+def _item_from_proposal(
+    p: DepartureProposal, library: CriteriaLibrary, parsed: ParsedDocumentSet,
+) -> DepartureItem:
     """Carry the AI's drafted fields onto a register line (status filled by the caller)."""
     crit = library.by_id(p.criterion_id) if p.criterion_id else None
+    matches = [clause for clause in parsed.clauses if clause.clause_id == p.clause_id]
+    if len(matches) > 1 and p.cited_text:
+        quote = " ".join(p.cited_text.lower().split())
+        supported = [c for c in matches if quote and quote in " ".join(c.text.lower().split())]
+        if len(supported) == 1:
+            matches = supported
+    source = matches[0] if len(matches) == 1 else None
     return DepartureItem(
-        clause=p.clause_id, criterion_id=p.criterion_id,
+        clause=p.clause_id,
+        part_id=source.part_id if source else "",
+        source_doc=source.source_doc if source else "",
+        criterion_id=p.criterion_id,
         category=crit.category if crit else "", clause_area=crit.clause_area if crit else "",
         extracted_value=p.extracted_value, cited_text=p.cited_text,
         amendment_proposal=p.amendment_proposal, rationale=p.rationale,
@@ -108,13 +120,13 @@ def match_criteria(
     for p in proposals.departures:
         if not p.criterion_id:
             # A clause that matched no criterion — surfaced, not dropped.
-            item = _item_from_proposal(p, library)
+            item = _item_from_proposal(p, library, parsed)
             item.status = STATUS_UNCOVERED
             uncovered.append(item)
             continue
 
         resolved.add(p.criterion_id)
-        item = _item_from_proposal(p, library)
+        item = _item_from_proposal(p, library, parsed)
         crit = library.by_id(p.criterion_id)
         if rules.is_threshold_criterion(p.criterion_id):
             # Deterministic numeric decision — the rule flags, never the AI.

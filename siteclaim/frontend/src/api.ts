@@ -122,6 +122,8 @@ export interface DispatchRequest {
   scope: ScopePackages | null;
   project_name: string;
   send: boolean;
+  // Force the local outbox even if SMTP happens to be configured on this machine.
+  dry_run?: boolean;
   // Human-edited drafts per (trade, firm); the outbox stores exactly the edited text.
   draft_overrides?: DraftOverride[];
   // Per-section remove/expand decisions from the attachment gate; honoured on the drafts path.

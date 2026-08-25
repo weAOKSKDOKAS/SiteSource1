@@ -115,8 +115,9 @@ class TestItFollowsTheClientsDocumentAndNotAGuess:
 class TestTheOriginalRefusalIsUnchanged:
 
     def test_a_read_schedule_with_unclassed_holes_still_refuses_by_name(self, client):
-        client.post(f"{BASE}/site/schedule", json={
+        client.post(f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"}, json={
             "set_id": SET,
+            "confirm": True,
             "schedule": {"set_id": SET, "stations": [
                 {"station": "CE19-ABH01", "soil_m": 30.0, "rock_m": 5.0, "length_m": 35.0},
                 {"station": "CE19-ABH02", "soil_m": 30.0, "rock_m": 5.0, "length_m": 35.0},
@@ -130,8 +131,9 @@ class TestTheOriginalRefusalIsUnchanged:
         assert "2.2a or 2.2b" in detail
 
     def test_a_fully_classified_schedule_settles(self, client):
-        client.post(f"{BASE}/site/schedule", json={
+        client.post(f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"}, json={
             "set_id": SET,
+            "confirm": True,
             "schedule": {"set_id": SET, "stations": [
                 {"station": "CE19-ABH01", "soil_m": 30.0, "rock_m": 5.0, "length_m": 35.0},
             ]}})
@@ -144,8 +146,9 @@ class TestTheOriginalRefusalIsUnchanged:
     def test_a_read_schedule_takes_precedence_over_the_bill_check(self, client):
         """Once holes are known, they are what the refusal names — station by station. The bill
         check is the fallback for the state where nothing is known, not a second gate."""
-        client.post(f"{BASE}/site/schedule", json={
+        client.post(f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"}, json={
             "set_id": SET,
+            "confirm": True,
             "schedule": {"set_id": SET, "stations": [
                 {"station": "CE19-ABH01", "soil_m": 30.0, "rock_m": 5.0, "length_m": 35.0},
             ]}})

@@ -124,25 +124,64 @@ def clause_candidates(ref: str) -> list[str]:
     return out
 
 
-def resolve_clauses(index: dict, ref: str) -> tuple[list, list[str]]:
-    """Every clause the reference names that the index actually holds, and the keys used.
+def _values(index: dict, candidate: str) -> list:
+    value = index.get(candidate)
+    if value is None:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _supports_any_fragment(quote: str, clause) -> bool:
+    haystack = _norm(getattr(clause, "text", "") or "")
+    return any(_norm(fragment) in haystack for fragment in _ELLIPSIS.split(quote or "")
+               if fragment.strip())
+
+
+def resolve_clauses(
+    index: dict, ref: str, *, quote: str = "", prefer_part_id: str = "",
+) -> tuple[list, list[str], list[str]]:
+    """Every clause named, the qualified keys used, and any unresolved duplicate references.
 
     Plural on purpose. A finding about a CONFLICT cites several clauses at once
     (``'1.2(d); 2.1; 4.3'``) and quotes a fragment from each, so "the clause this line cites" is
     not a single thing and pretending otherwise is what made those lines unverifiable.
     """
-    clauses, keys = [], []
+    clauses, keys, ambiguous = [], [], []
     for candidate in clause_candidates(ref):
-        clause = index.get(candidate)
-        if clause is not None and candidate not in keys:
-            clauses.append(clause)
-            keys.append(candidate)
-    return clauses, keys
+        found = _values(index, candidate)
+        if prefer_part_id:
+            preferred = [c for c in found if getattr(c, "part_id", "") == prefer_part_id]
+            if preferred:
+                found = preferred
+        if len(found) > 1 and quote:
+            supported = [c for c in found if _supports_any_fragment(quote, c)]
+            if supported:
+                found = supported
+        if len(found) > 1:
+            where = ", ".join(
+                (getattr(c, "part_id", "") or getattr(c, "source_doc", "") or "unknown document")
+                for c in found
+            )
+            ambiguous.append(f"{candidate} occurs in {where}")
+        for clause in found:
+            identity = (
+                f"{getattr(clause, 'part_id', '') or getattr(clause, 'source_doc', '')}::{candidate}"
+                if len(found) > 1 or getattr(clause, "part_id", "") or getattr(clause, "source_doc", "")
+                else candidate
+            )
+            if clause not in clauses:
+                clauses.append(clause)
+                keys.append(identity)
+    return clauses, keys, ambiguous
 
 
-def resolve_clause(index: dict, ref: str):
+def resolve_clause(index: dict, ref: str, *, quote: str = "", prefer_part_id: str = ""):
     """``(clause, key)`` for the first candidate present in the index, else ``(None, "")``."""
-    clauses, keys = resolve_clauses(index, ref)
+    clauses, keys, ambiguous = resolve_clauses(
+        index, ref, quote=quote, prefer_part_id=prefer_part_id,
+    )
+    if ambiguous:
+        return None, ""
     return (clauses[0], keys[0]) if clauses else (None, "")
 
 
@@ -175,7 +214,7 @@ def unsupported_fragments(quote: str, clauses: list) -> list[str]:
 
 def verify_citations(register: DepartureRegister, parsed: ParsedDocumentSet) -> list[CitationCheck]:
     """Verify every cited clause deterministically; mark failures ``citation_failed`` in place."""
-    index = parsed.clause_index()
+    index = parsed.clause_multimap()
     checks: list[CitationCheck] = []
     for item in register.items:
         # An unresolved criterion cites no clause — nothing to verify.
@@ -189,9 +228,18 @@ def verify_citations(register: DepartureRegister, parsed: ParsedDocumentSet) -> 
         # Caught doing exactly that to two dismissed lines on the live CIC register.
         if item.status in HUMAN_VERDICTS:
             continue
-        clauses, keys = resolve_clauses(index, item.clause)
+        clauses, keys, ambiguous = resolve_clauses(
+            index, item.clause, quote=item.cited_text, prefer_part_id=item.part_id,
+        )
         missing = unsupported_fragments(item.cited_text, clauses) if (clauses and item.cited_text) else []
-        if not clauses:
+        if ambiguous:
+            check = CitationCheck(
+                item=item.item, clause=item.clause, found=False, supported=False,
+                note=("the clause reference is ambiguous across the tender pack ("
+                      + "; ".join(ambiguous)
+                      + "). Select/re-run against the correct document before relying on it."),
+            )
+        elif not clauses:
             # Name what was tried, so a genuine miss stays legible rather than looking like the
             # formatting problem `clause_candidates` exists to absorb.
             tried = ", ".join(repr(c) for c in clause_candidates(item.clause))
@@ -237,7 +285,7 @@ def locate_citations(
     """
     from client_boq.ingest import pdfops  # local: keeps the parse-only guard free of PDF cost
 
-    index = parsed.clause_index()
+    index = parsed.clause_multimap()
     by_part = {spec.part_id: (spec, path) for spec, path in parts}
     cache: dict[str, bytes] = {}
 
@@ -257,7 +305,9 @@ def locate_citations(
         # Same resolution as verify_citations, deliberately via the same helper: if these two
         # disagreed about what a reference means, a line could pass verification and then have
         # nowhere to look, or vice versa.
-        clause, _key = resolve_clause(index, item.clause)
+        clause, _key = resolve_clause(
+            index, item.clause, quote=item.cited_text, prefer_part_id=item.part_id,
+        )
         needle = (item.cited_text or "").strip() or (getattr(clause, "text", "") or "").strip()
         part_id = getattr(clause, "part_id", "") if clause is not None else ""
         if not needle or part_id not in by_part:

@@ -60,7 +60,13 @@ class GmailUnavailable(RuntimeError):
 def token_path() -> Path:
     """Where the OAuth token lives (``GMAIL_TOKEN_PATH``, default ``backend/.gmail_token.json``)."""
     raw = os.getenv("GMAIL_TOKEN_PATH", "").strip()
-    return Path(raw) if raw else _DEFAULT_TOKEN_PATH
+    if not raw:
+        return _DEFAULT_TOKEN_PATH
+    path = Path(raw)
+    # `.env` lives in backend and operators naturally write `.gmail_token.json` there. Resolving
+    # against the process cwd made the same configuration work when launched inside backend and
+    # fail when launched from the repository root.
+    return path if path.is_absolute() else _DEFAULT_TOKEN_PATH.parent / path
 
 
 def credentials_configured() -> bool:
@@ -89,8 +95,12 @@ def token_state() -> tuple[str, str]:
         return "expired", "expired with no refresh token — publish the consent screen to Production and re-authorise"
     try:
         from google.oauth2.credentials import Credentials
-    except ImportError:
-        return "no_libs", "Google API libraries not installed — pip install -r requirements.txt"
+    except ImportError as exc:
+        return (
+            "no_libs",
+            f"Google API dependency failed to import ({exc}) — reinstall this Python environment "
+            "from requirements.txt",
+        )
     try:
         creds = Credentials.from_authorized_user_file(str(path), SCOPES)
     except ValueError as exc:
@@ -106,6 +116,7 @@ def token_state() -> tuple[str, str]:
 # and the last real-call failure so the status surface can reveal a token that silently died —
 # which the file-only, network-free token_state() cannot see — without any status-read I/O.
 _STATE_LOCK = threading.Lock()
+_CREDENTIAL_LOCK = threading.Lock()
 _DRAFTS_CREATED = 0
 _LAST_ERROR = ""
 
@@ -137,6 +148,16 @@ def _set_last_error(message: str) -> None:
         _LAST_ERROR = message
 
 
+def note_draft_failure(message: str) -> None:
+    """Expose a failure that happened while creating the shared draft service.
+
+    Batch drafting builds the Gmail service once before calling :func:`create_draft_ids`; without
+    this small public seam, a token-refresh/import failure at that point never reached the status
+    surface even though every draft failed.
+    """
+    _set_last_error(message)
+
+
 def _log(event: str, **fields) -> None:
     """One line per Gmail call to stdout, plus a JSONL record when ``SITESOURCE_GMAIL_LOG`` names
     a file (the ``SITESOURCE_LLM_LOG`` pattern). Never raises — logging must not break a call."""
@@ -151,7 +172,7 @@ def _log(event: str, **fields) -> None:
             pass
 
 
-def _load_credentials():
+def _load_credentials_unlocked():
     """The refreshed OAuth credentials from the token file (lazy Google imports). Raises
     :class:`GmailUnavailable` with the exact fix when anything is missing or expired."""
     try:
@@ -188,7 +209,9 @@ def _load_credentials():
                 "Google Cloud console, delete the token file and re-run "
                 f"`python -m pipeline.gmail_client`. ({exc})"
             ) from exc
-        path.write_text(creds.to_json(), encoding="utf-8")  # persist the refreshed token
+        pending = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        pending.write_text(creds.to_json(), encoding="utf-8")
+        pending.replace(path)  # a poller can never observe half of a refreshed token
         return creds
     raise GmailUnavailable(
         f"Gmail token at {path} is expired with no refresh token — delete it and re-run "
@@ -196,14 +219,28 @@ def _load_credentials():
     )
 
 
+def _load_credentials():
+    """Serialise refresh + atomic token replacement across poller and foreground drafting."""
+    with _CREDENTIAL_LOCK:
+        return _load_credentials_unlocked()
+
+
 def build_service():
     """A Gmail API service from the env credentials (lazy import; network only on use).
     Tests never call this — every public function accepts an injected ``service`` stub."""
-    creds = _load_credentials()
-    from googleapiclient.discovery import build  # lazy
+    try:
+        creds = _load_credentials()
+        from googleapiclient.discovery import build  # lazy
 
-    # cache_discovery=False: no file-cache warnings, no external discovery-doc read at runtime.
-    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+        # cache_discovery=False: no file-cache warnings, no external discovery-doc read at runtime.
+        return build("gmail", "v1", credentials=creds, cache_discovery=False)
+    except GmailUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 — SDK/import construction failures are transport state
+        raise GmailUnavailable(
+            f"Gmail service could not start ({type(exc).__name__}: {exc}). Reinstall the backend "
+            "environment from requirements.txt, then retry."
+        ) from exc
 
 
 # The header that says "we sent this".

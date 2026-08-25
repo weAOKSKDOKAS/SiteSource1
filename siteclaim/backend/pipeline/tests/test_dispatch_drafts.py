@@ -44,7 +44,10 @@ def test_draft_overrides_land_in_the_sent_bundles():
         ],
     }).json()
     by_firm = {b["firm_id"]: b for b in sent["bundles"]}
-    assert by_firm["F-EL-02"]["email_subject"] == edited_subject
+    # The person's prose is preserved, and the non-editable correlation tag is restored if the
+    # edit removed it so the eventual reply can still be assigned to this tender.
+    assert by_firm["F-EL-02"]["email_subject"].startswith(edited_subject)
+    assert "[SiteSource Ref:" in by_firm["F-EL-02"]["email_subject"]
     assert by_firm["F-EL-02"]["email_body"] == edited_body
     assert by_firm["F-EL-02"]["status"] == "sent_mock"
     # the untouched firm keeps its composed draft
@@ -161,6 +164,18 @@ class _OkGmailService:
         return {"id": "draft-ok"}
 
 
+class _CountingGmailService(_OkGmailService):
+    def __init__(self):
+        self.creates = 0
+
+    def create(self, userId, body):  # noqa: N803 — Gmail's parameter name
+        self.creates += 1
+        return self
+
+    def execute(self):
+        return {"id": f"draft-{self.creates}", "message": {"id": f"message-{self.creates}"}}
+
+
 def _two_firm_bundles(with_email: str, no_email: str):
     from schemas.models import DispatchBundle, DispatchSet
 
@@ -225,6 +240,60 @@ def test_without_the_override_a_no_email_firm_still_reports_no_contact(monkeypat
     assert body["drafted"] == [with_email]                                    # the resolvable firm drafts as before
     reasons = {f["firm_id"]: f["reason"] for f in body["failed"]}
     assert "no contact email" in reasons[no_email]                            # the no-email firm still reported
+
+
+def test_retrying_the_same_reviewed_enquiry_does_not_duplicate_the_gmail_draft(monkeypatch, tmp_path):
+    from schemas.models import DispatchBundle, DispatchSet
+
+    service = _CountingGmailService()
+    monkeypatch.setenv("DEMO_MODE", "false")
+    monkeypatch.setenv("GMAIL_TEST_RECIPIENT", "test@example.com")
+    monkeypatch.setenv("SITESOURCE_WORKDIR", str(tmp_path))
+    monkeypatch.setattr("pipeline.gmail_client.build_service", lambda: service)
+    monkeypatch.setattr("api.build_dispatch", lambda *a, **k: DispatchSet(bundles=[DispatchBundle(
+        firm_id="F1", firm_name="Firm", trade="ground_investigation:2",
+        email_subject="Reviewed [SiteSource Ref: tender.F1.ground_investigation:2]",
+        email_body="Exact reviewed body",
+    )]))
+    payload = {"shortlist": {"per_trade": {}}, "approvals": {}, "project_name": "Tender"}
+
+    first = client.post("/dispatch/drafts", json=payload).json()
+    second = client.post("/dispatch/drafts", json=payload).json()
+
+    assert service.creates == 1
+    assert first["drafted_pairs"][0]["existing"] is False
+    assert second["drafted_pairs"][0]["existing"] is True
+    assert second["drafted_pairs"][0]["trade"] == "ground_investigation:2"
+
+
+def test_one_firm_on_two_packages_has_two_unambiguous_results(monkeypatch, tmp_path):
+    from schemas.models import DispatchBundle, DispatchSet
+
+    service = _CountingGmailService()
+    monkeypatch.setenv("DEMO_MODE", "false")
+    monkeypatch.setenv("GMAIL_TEST_RECIPIENT", "test@example.com")
+    monkeypatch.setenv("SITESOURCE_WORKDIR", str(tmp_path))
+    monkeypatch.setattr("pipeline.gmail_client.build_service", lambda: service)
+    monkeypatch.setattr("api.build_dispatch", lambda *a, **k: DispatchSet(bundles=[
+        DispatchBundle(
+            firm_id="F1", firm_name="Firm", trade="ground_investigation:1",
+            email_subject="One [SiteSource Ref: tender.F1.ground_investigation:1]", email_body="One",
+        ),
+        DispatchBundle(
+            firm_id="F1", firm_name="Firm", trade="ground_investigation:2",
+            email_subject="Two [SiteSource Ref: tender.F1.ground_investigation:2]", email_body="Two",
+        ),
+    ]))
+
+    body = client.post("/dispatch/drafts", json={
+        "shortlist": {"per_trade": {}}, "approvals": {}, "project_name": "Tender",
+    }).json()
+
+    assert service.creates == 2
+    assert {(result["trade"], result["firm_id"]) for result in body["drafted_pairs"]} == {
+        ("ground_investigation:1", "F1"),
+        ("ground_investigation:2", "F1"),
+    }
 
 
 def test_post_contacts_is_disabled_in_demo():

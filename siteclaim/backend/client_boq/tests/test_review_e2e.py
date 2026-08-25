@@ -56,13 +56,17 @@ def test_review_run_produces_every_status_and_gates_estimate() -> None:
     # 3A — one register, every check tagged by source.
     sources = {i["source"] for i in regbody["items"]}
     assert {"criteria", "scope_alignment", "program", "cashflow"} <= sources, sources
-    # 1A — unresolved presented as one grouped section; the actionable line list excludes them.
+    # Unresolved criteria remain grouped for orientation and also enter the verdict queue: silence
+    # is a risk position, not a machine state the human gate may approve untouched.
     assert regbody["unresolved"]["count"] >= 1
-    assert all(i["status"] != STATUS_UNRESOLVED for i in regbody["line_items"])
+    assert any(i["status"] == STATUS_UNRESOLVED for i in regbody["line_items"])
     # 2A — the aligned section carries value + why, not just a count.
     assert regbody["aligned"] and all(a["extracted_value"] and a["why"] for a in regbody["aligned"])
-    # 3A — the cash-flow section is present with at least one negative-cash month.
-    assert regbody["cashflow"] is not None and regbody["cashflow"]["negative_periods"]
+    # Cash flow is present but cannot invent a contract value/programme at review time. The missing
+    # inputs are a register finding and the curve remains absent until costing supplies them.
+    assert regbody["cashflow"] is not None
+    assert regbody["cashflow"]["points"] == []
+    assert regbody["cashflow"]["working_capital_peak"] is None
 
     # The register is persisted and readable from the tables (source of truth).
     reg = client.get(f"/client-boq/review/register/{set_id}")
@@ -81,8 +85,10 @@ def test_review_run_produces_every_status_and_gates_estimate() -> None:
 
     # A rule_flagged line CAN be confirmed, and approving opens the gate — the human is the verdict writer.
     flagged_item = next(d["item"] for d in result["register"]["items"] if d["status"] == STATUS_RULE_FLAGGED)
+    decisions = {str(d["item"]): STATUS_DISMISSED for d in result["register"]["items"]}
+    decisions[str(flagged_item)] = STATUS_CONFIRMED
     approve = client.post("/client-boq/review/approve", json={
-        "set_id": set_id, "decisions": {str(flagged_item): STATUS_CONFIRMED}, "approved": True,
+        "set_id": set_id, "decisions": decisions, "approved": True,
     })
     assert approve.status_code == 200
     assert approve.json()["review_approved"] is True
@@ -115,3 +121,21 @@ def test_dismiss_verdict_persists_and_citation_failed_can_be_dismissed() -> None
     status = {d["item"]: d["status"] for d in reg["register"]["items"]}
     assert status[candidate_item] == STATUS_DISMISSED
     assert status[failed_item] == STATUS_DISMISSED  # a failed citation may be dismissed, not confirmed
+
+
+def test_closing_with_untouched_machine_findings_is_rejected_atomically() -> None:
+    client = _client()
+    result = _run_review(client)
+    set_id = result["set_id"]
+    target = next(d for d in result["register"]["items"] if d["status"] != STATUS_CITATION_FAILED)
+    was = target["status"]
+
+    response = client.post("/client-boq/review/approve", json={
+        "set_id": set_id,
+        "decisions": {str(target["item"]): STATUS_DISMISSED},
+        "approved": True,
+    })
+    assert response.status_code == 409 and "machine status" in response.json()["detail"]
+    assert client.get(f"/client-boq/gate/{set_id}").json()["review_approved"] is False
+    after = client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
+    assert next(item for item in after if item["item"] == target["item"])["status"] == was

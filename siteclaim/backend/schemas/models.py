@@ -414,6 +414,13 @@ class ItemRate(BaseModel):
     unit: Optional[str] = None
     rate: Optional[float] = None
     amount: Optional[float] = None
+    # The tender's own quantity is the evaluation basis.  A bidder's returned quantity remains
+    # evidence (and may reveal a scope misunderstanding) but can never change the comparison.
+    canonical_ref: str = ""
+    tender_qty: Optional[float] = None
+    returned_qty: Optional[float] = None
+    evaluated_amount: Optional[float] = None
+    quantity_variance: Optional[float] = None
 
 
 class LevelledBid(BaseModel):
@@ -424,6 +431,9 @@ class LevelledBid(BaseModel):
     trade: str
     normalized_total: float
     corrected_total: float
+    # Common tender-quantity basis before peer-valued scope gaps.  Equals corrected_total on the
+    # legacy/no-scope path, preserving old integrations while making the authoritative basis clear.
+    evaluated_total: float = 0.0
     item_rates: list[ItemRate] = Field(default_factory=list)  # per-item rate comparison (primary)
     arithmetic_findings: list[ArithmeticFinding] = Field(default_factory=list)
     exclusions: list[str] = Field(default_factory=list)
@@ -437,6 +447,10 @@ class RankedFirm(BaseModel):
     firm_id: str
     firm_name: str
     corrected_total: float
+    # Tender-quantity evaluation before peer-valued missing scope.
+    evaluated_total: Optional[float] = None
+    # Like-for-like common-scope comparison. Ranking evidence only, never final price money.
+    normalized_total: Optional[float] = None
     risk_flags: list[RiskFlag] = Field(default_factory=list)
     recommended_against: bool = False
     reason: str = ""
@@ -448,6 +462,8 @@ class RankedFirm(BaseModel):
 class BidDistributionPoint(BaseModel):
     firm_name: str
     corrected_total: float
+    evaluated_total: Optional[float] = None
+    normalized_total: Optional[float] = None
 
 
 class HistoricalBand(BaseModel):

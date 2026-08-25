@@ -53,6 +53,9 @@ from client_boq.boq.model import (
     CHARGE_GFT,
     CHARGE_PRELIM,
     CHARGE_RIG_DAY,
+    DRIVER_FIXED,
+    DRIVER_GFT,
+    DRIVER_SITE_TEAM,
     INPUT_BLOCKS,
     CostingModel,
     specs_in,
@@ -413,18 +416,35 @@ def _production(ws, programme: Programme, model: CostingModel, where: _Ref) -> N
     row += 2
 
     ws.cell(row=row, column=2,
-            value="DERIVED PROGRAMME  (Method A — banded, the pricing basis)").font = LABEL
+            value="PROGRAMME BASIS  (band evidence beside the confirmed execution basis)").font = LABEL
     row += 1
-    days_row = row
-    ws.cell(row=row, column=2, value="TOTAL RIG WORK-DAYS").font = HEADING
-    ws.cell(row=row, column=3,
-            value=f"=$D${days_row}*{where.get('inputs.p10_multiplier')}")
+    band_days_row = row
+    ws.cell(row=row, column=2, value="BAND RIG WORK-DAYS")
     ws.cell(row=row, column=4,
             value=(f"={where.get('q.total_m')}/{where.get('band.rate')}"
                    f"*{where.get('inputs.residual_site_factor')}"))
+    ws.cell(row=row, column=6, value="Method A before any confirmed Site-group basis.").font = NOTE
+    where.put("band_work_days", ws.title, f"$D${band_days_row}")
+    row += 1
+
+    days_row = row
+    ws.cell(row=row, column=2, value="SELECTED TOTAL RIG WORK-DAYS").font = HEADING
+    ws.cell(row=row, column=3,
+            value=f"=$D${days_row}*{where.get('inputs.p10_multiplier')}")
+    selected_days = (
+        f"={where.get('band_work_days')}"
+        if programme.work_days_source == "band" else programme.work_days
+    )
+    chosen = ws.cell(row=row, column=4, value=selected_days)
+    if programme.work_days_source == "site_groups":
+        chosen.font = INPUT
     ws.cell(row=row, column=5,
             value=f"=$D${days_row}*{where.get('inputs.p90_multiplier')}")
     ws.cell(row=row, column=6, value="work-day")
+    ws.cell(row=row, column=7, value=(
+        "Confirmed checked Site-group rig-days." if programme.work_days_source == "site_groups"
+        else "Linked to the BQ productivity band."
+    )).font = NOTE
     where.put("work_days", ws.title, f"$D${days_row}")
     where.put("work_days_p90", ws.title, f"$E${days_row}")
     row += 1
@@ -489,6 +509,7 @@ def _production(ws, programme: Programme, model: CostingModel, where: _Ref) -> N
     ws.cell(row=row, column=4,
             value=f"={where.get('work_days')}*{where.get('inputs.calendar_to_work_day')}")
     ws.cell(row=row, column=6, value="cal-day")
+    where.put("calendar_days", ws.title, f"$D${row}")
     row += 1
 
     ws.cell(row=row, column=2, value="Work-days available in the contract period, per rig")
@@ -498,10 +519,35 @@ def _production(ws, programme: Programme, model: CostingModel, where: _Ref) -> N
     where.put("days_available", ws.title, f"$D${row}")
     row += 1
 
-    ws.cell(row=row, column=2, value="RIGS REQUIRED (concurrent)").font = HEADING
+    ws.cell(row=row, column=2, value="RIGS REQUIRED (exact)")
     ws.cell(row=row, column=4, value=f"={where.get('work_days')}/{where.get('days_available')}")
-    ws.cell(row=row, column=6, value="Round up. Drives Bill 1 time-related preliminaries.")
+    where.put("rigs_exact", ws.title, f"$D${row}")
+    row += 1
+
+    ws.cell(row=row, column=2, value="RIGS REQUIRED (floor)")
+    ws.cell(row=row, column=4, value=f"=ROUNDUP({where.get('rigs_exact')},0)")
+    where.put("rigs_floor", ws.title, f"$D${row}")
+    row += 1
+
+    ws.cell(row=row, column=2, value="RIGS SELECTED (human decision)").font = HEADING
+    selected_rigs = ws.cell(row=row, column=4, value=programme.selected_rigs)
+    selected_rigs.font = INPUT
+    ws.cell(row=row, column=6, value="nr")
+    ws.cell(row=row, column=7, value="The floor is evidence; this is the confirmed execution choice.").font = NOTE
     where.put("rigs", ws.title, f"$D${row}")
+    row += 1
+
+    ws.cell(row=row, column=2, value="MOBILISATIONS SELECTED (human decision)").font = HEADING
+    selected_mobs = ws.cell(row=row, column=4, value=programme.selected_mobilisations)
+    selected_mobs.font = INPUT
+    ws.cell(row=row, column=6, value="nr")
+    where.put("mobilisations", ws.title, f"$D${row}")
+    row += 1
+
+    ws.cell(row=row, column=2, value="Selected duration per spread")
+    ws.cell(row=row, column=4, value=f"={where.get('work_days')}/{where.get('rigs')}")
+    ws.cell(row=row, column=6, value="work-day")
+    where.put("selected_duration", ws.title, f"$D${row}")
     row += 1
 
     ws.cell(row=row, column=2, value="Standing time")
@@ -667,14 +713,14 @@ def _resource_rates(ws, model: CostingModel, spread: Spread, where: _Ref) -> Non
     ws.cell(row=row, column=2, value="Site team cost — full programme")
     ws.cell(row=row, column=5,
             value=(f"={where.get('contract_day')}*{where.get('teams')}"
-                   f"*{where.get('days_available')}")).number_format = MONEY
+                   f"*{where.get('selected_duration')}")).number_format = MONEY
     where.put("team_cost", ws.title, f"$E${row}")
     row += 1
 
     ws.cell(row=row, column=2, value="GFT cost — full programme")
     ws.cell(row=row, column=5,
             value=(f"={where.get('gft_day')}*{where.get('gfts')}"
-                   f"*{where.get('days_available')}")).number_format = MONEY
+                   f"*{where.get('selected_duration')}")).number_format = MONEY
     ws.cell(row=row, column=6,
             value="Zero until the GFT day-rate is entered — supervising the rigs is not free."
             ).font = NOTE
@@ -704,7 +750,17 @@ def _item_buildup(ws, model: CostingModel, buildup: Buildup, where: _Ref) -> Non
     first = row
     for line in buildup.rows:
         ws.cell(row=row, column=2, value=line.label)
-        ws.cell(row=row, column=3, value=line.quantity).number_format = NUMBER
+        linked_quantity = {
+            DRIVER_FIXED: where.formula("mobilisations"),
+            DRIVER_SITE_TEAM: (
+                f"={where.get('teams')}*{where.get('selected_duration')}"
+            ),
+            DRIVER_GFT: f"={where.get('gfts')}*{where.get('selected_duration')}",
+        }.get(line.driver)
+        qty = ws.cell(row=row, column=3, value=linked_quantity or line.quantity)
+        qty.number_format = NUMBER
+        if linked_quantity:
+            qty.font = LINK
         if line.unit_cost is not None:
             ws.cell(row=row, column=4, value=line.unit_cost).number_format = MONEY
         ws.cell(row=row, column=5, value=f"=C{row}*D{row}" if line.unit_cost is not None
@@ -761,8 +817,8 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
                     f"Every one of those lines is tinted below.")
         ws["A3"].font = ALARM_FONT
         ws["A3"].alignment = Alignment(wrap_text=True, vertical="center")
-        ws.merge_cells("A3:M3")
-        for column in range(1, 14):
+        ws.merge_cells("A3:Q3")
+        for column in range(1, 18):
             ws.cell(row=3, column=column).fill = ALARM_FILL
         ws.row_dimensions[3].height = 30
         ws.sheet_properties.tabColor = ALARM_TAB
@@ -776,6 +832,13 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
     notes_head = ws.cell(row=4, column=13, value="Notes and warnings")
     notes_head.font = HEADING
     notes_head.fill = HEADER_FILL
+    for column, head in enumerate(
+        ["Base direct cost", "Sweep spread", "Sweep loading", "Adjusted direct cost"],
+        start=14,
+    ):
+        cell = ws.cell(row=4, column=column, value=head)
+        cell.font = HEADING
+        cell.fill = HEADER_FILL
     # The banner and the header stay on screen. Without this the warning above scrolls away on the
     # first wheel-turn and the grand total is read with nothing in view.
     ws.freeze_panes = "A5"
@@ -802,6 +865,17 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
         ws.cell(row=row, column=3, value=line.description).alignment = Alignment(wrap_text=True)
         ws.cell(row=row, column=4, value="-" if line.lump else line.qty)
         ws.cell(row=row, column=5, value=line.unit)
+        base_direct = ws.cell(row=row, column=14, value=line.base_direct_cost)
+        base_direct.number_format = MONEY
+        spread_adjustment = ws.cell(row=row, column=15, value=line.sweep_spread_cost)
+        loading_adjustment = ws.cell(row=row, column=16, value=line.sweep_loading_cost)
+        spread_adjustment.number_format = MONEY
+        loading_adjustment.number_format = MONEY
+        if line.sweep_spread_cost or line.sweep_loading_cost:
+            spread_adjustment.font = INPUT
+            loading_adjustment.font = INPUT
+        adjusted = ws.cell(row=row, column=17, value=f"=SUM(N{row}:P{row})")
+        adjusted.number_format = MONEY
 
         if line.source == "client":
             ws.cell(row=row, column=11, value=line.rate_to_submit).number_format = MONEY
@@ -831,10 +905,16 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
                 if target:
                     prelim = target if line.prelim_days == 1.0 else f"{target}*{line.prelim_days}"
             source = basis or lab or prelim
-            ws.cell(row=row, column=6, value=f"={source}" if source else line.cost_basis
-                    ).font = LINK if source else INPUT
-            ws.cell(row=row, column=7,
-                    value=f"=IF(ISNUMBER(D{row}),D{row}*F{row},F{row})").number_format = MONEY
+            if source:
+                base_direct.value = f"=IF(ISNUMBER(D{row}),D{row}*({source}),({source}))"
+                base_direct.font = LINK
+            adjusted_basis = ws.cell(
+                row=row, column=6,
+                value=f"=IF(ISNUMBER(D{row}),Q{row}/D{row},Q{row})",
+            )
+            adjusted_basis.number_format = MONEY
+            adjusted_basis.font = LINK
+            ws.cell(row=row, column=7, value=f"=Q{row}").number_format = MONEY
             ws.cell(row=row, column=8, value=where.formula("selling_factor")).font = LINK
             ws.cell(row=row, column=9, value=f"=F{row}*H{row}").number_format = MONEY
             ws.cell(row=row, column=10, value=(
@@ -856,7 +936,7 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
         # The marking that cannot be off-screen. Column M begins past ~1,380 px of columns B..L,
         # so a note there leaves the visible part of a placeholder row identical to a real one.
         if line.source == "placeholder":
-            for column in range(2, 14):
+            for column in range(2, 18):
                 ws.cell(row=row, column=column).fill = PLACEHOLDER_FILL
 
         if line.full_ref in dupes:
@@ -903,7 +983,7 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
     if priced.unpriced or priced.problems or conservation:
         row += 2
         ws.cell(row=row, column=3, value="WHAT IS NOT SETTLED").font = HEADING
-        for column in range(2, 14):
+        for column in range(2, 18):
             ws.cell(row=row, column=column).fill = ALARM_FILL
         row += 1
         # THE ONE THING NO RATE ON THIS SHEET CAN SHOW. Every rate here can be arithmetically
@@ -932,7 +1012,7 @@ def _bq_priced(ws, priced: PricedBQ, where: _Ref, conservation: str = "") -> Non
             row += 1
 
     _widths(ws, {"B": 10, "C": 56, "D": 11, "E": 8, "F": 16, "G": 15, "H": 13, "I": 14, "J": 14,
-                 "K": 16, "L": 16, "M": 60})
+                 "K": 16, "L": 16, "M": 60, "N": 16, "O": 15, "P": 15, "Q": 18})
 
 
 # ---------------------------------------------------------------------------

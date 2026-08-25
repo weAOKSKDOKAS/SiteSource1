@@ -12,6 +12,7 @@ returned Schedule of Rates; ``/contacts`` exposes the address book.
 """
 
 import asyncio
+import base64
 import logging
 import os
 import threading
@@ -159,9 +160,11 @@ _log = logging.getLogger("sitesource.api")
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Start the background Gmail reply poller when enabled (GMAIL_POLLING_ENABLED=true and not
-    DEMO) and stop it cleanly on shutdown. Off by default, so the demo, the tests, and an
-    unconfigured install never poll."""
+    """Start the Gmail reply poller when explicitly enabled or when a usable token is present.
+
+    DEMO, unconfigured credentials, broken libraries and unusable tokens stay off; shutdown always
+    cancels the task cleanly.
+    """
     task = None
     if reply_poller.polling_enabled():
         task = asyncio.create_task(reply_poller.run_forever(_poller_process_reply))
@@ -954,6 +957,8 @@ class AttachmentOverride(BaseModel):
 
 
 class DispatchRequest(BaseModel):
+    # Canonical client_boq identity. Empty only for the standalone procurement workflow.
+    set_id: str = ""
     shortlist: ShortlistSet
     approvals: dict[str, list[str]] = Field(default_factory=dict)
     scope: ScopePackages | None = None
@@ -964,6 +969,83 @@ class DispatchRequest(BaseModel):
     demo_fixture: str | None = DISPATCH_FIXTURE
     draft_overrides: list[DraftOverride] = Field(default_factory=list)
     attachment_overrides: list[AttachmentOverride] = Field(default_factory=list)
+    # Explicit human acknowledgement of degraded/missing documents shown in the attachment plan.
+    # Only the client_boq live path (set_id present) requires it; standalone procurement keeps its
+    # existing API contract.
+    plan_warnings_acknowledged: bool = False
+
+
+def _validate_client_dispatch(
+    set_id: str,
+    approvals: dict[str, list[str]],
+    scope: ScopePackages | None,
+    shortlist: ShortlistSet | None = None,
+) -> None:
+    """Recheck the authoritative tender state before any client_boq dispatch work.
+
+    The browser used to post an entire stale scope/shortlist as if it were authority. A later
+    no-bid, reopened review, or sublet→self-perform decision did not matter: the old payload still
+    drafted. Standalone procurement has no ``set_id`` and keeps its existing contract.
+    """
+    if not set_id or demo_mode():
+        return
+    from bridge import bid as bid_mod, decisions as decision_mod
+    from bridge.identity import bridge_conn, run_ref_for
+    from client_boq import store as cb_store
+
+    ref = run_ref_for(set_id)
+    conn = bridge_conn()
+    try:
+        if not cb_store.review_is_approved(conn, ref):
+            raise HTTPException(
+                status_code=409,
+                detail="The review register was reopened or is not approved. Close that gate before drafting.",
+            )
+        decision = bid_mod.load_bid_decision(ref)
+        if (decision or {}).get("verdict") != bid_mod.BID:
+            raise HTTPException(
+                status_code=409,
+                detail="This tender is not currently marked BID. Confirm BID before contacting firms.",
+            )
+        proposal = routing.read_proposal(conn, ref)
+        route_rows = decision_mod.load_decisions(conn, ref)
+    finally:
+        conn.close()
+
+    proposal_keys = {row["package_key"] for row in proposal}
+    route_by_key = {row["package_key"]: row["chosen_route"] for row in route_rows}
+    if not proposal_keys or set(route_by_key) != proposal_keys:
+        raise HTTPException(
+            status_code=409,
+            detail="Routing is incomplete or stale. Re-propose and confirm every current package.",
+        )
+    active_sublet = {key for key, route in route_by_key.items() if route == SUBLET}
+    scope_keys = {pkg.trade for pkg in (scope.packages if scope is not None else [])}
+    if scope is None or scope_keys != active_sublet:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The sourcing scope no longer matches the confirmed sublet packages. Reload "
+                "Sourcing; current sublet packages are: " + ", ".join(sorted(active_sublet))
+            ),
+        )
+    selected_keys = {key for key, firms in approvals.items() if firms}
+    stale_selected = sorted(selected_keys - active_sublet)
+    if stale_selected:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Selected firms remain on non-sublet package(s): {', '.join(stale_selected)}.",
+        )
+    if shortlist is not None:
+        invalid: list[str] = []
+        for key, firms in approvals.items():
+            candidates = {c.firm.firm_id for c in shortlist.per_trade.get(key, [])}
+            invalid.extend(f"{key}/{firm}" for firm in firms if firm not in candidates)
+        if invalid:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Selected firm(s) are not on the current shortlist: {', '.join(invalid)}.",
+            )
 
 
 def _tender_ref(project_name: str) -> str:
@@ -1018,7 +1100,14 @@ def _confirmed_spec_map(tender_id: str) -> dict[str, str]:
 
 
 def _apply_draft_overrides(dispatch: DispatchSet, overrides: list[DraftOverride]) -> DispatchSet:
-    """Replace composed subject/body with the human's edits, matched by (trade, firm)."""
+    """Replace composed subject/body with the human's edits, matched by (trade, firm).
+
+    The correlation tag is structural, not editable prose. Preserve the canonical tag even if a
+    subject edit removes it; otherwise the Gmail draft succeeds but its eventual reply cannot be
+    assigned to this tender.
+    """
+    import re
+
     if not overrides:
         return dispatch
     by_key = {(o.trade, o.firm_id): o for o in overrides}
@@ -1026,30 +1115,74 @@ def _apply_draft_overrides(dispatch: DispatchSet, overrides: list[DraftOverride]
     for bundle in dispatch.bundles:
         edit = by_key.get((bundle.trade, bundle.firm_id))
         if edit is not None:
+            subject = edit.subject or bundle.email_subject
+            match = re.search(r"\[SiteSource Ref:\s*([^\]]+)\]", bundle.email_subject)
+            if match:
+                subject = reply_loop.subject_with_ref(subject, match.group(1).strip())
             bundle = bundle.model_copy(update={
-                "email_subject": edit.subject or bundle.email_subject,
+                "email_subject": subject,
                 "email_body": edit.body or bundle.email_body,
             })
         bundles.append(bundle)
     return DispatchSet(bundles=bundles)
 
 
+def _complete_draft_overrides(
+    overrides: list[DraftOverride],
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """Reviewed subject/body pairs that can bypass a second model composition pass.
+
+    A partial override still needs the composed value for its blank field, so only complete pairs
+    are safe to reuse as the whole draft.  ``_apply_draft_overrides`` remains the final authority
+    for both complete and partial edits.
+    """
+    return {
+        (o.trade, o.firm_id): (o.subject, o.body)
+        for o in overrides
+        if o.subject.strip() and o.body.strip()
+    }
+
+
 @app.post("/dispatch", response_model=DispatchSet)
 def post_dispatch(req: DispatchRequest) -> DispatchSet:
     # Live runs get a workspace so the SoR sheets are generated and real originals
     # (persisted at ingest-upload) are attached; the demo describes bundles only.
+    _validate_client_dispatch(req.set_id, req.approvals, req.scope, req.shortlist)
     workspace = None if demo_mode() else Workspace()
+    ref = _tender_ref(req.project_name)
     dispatch = build_dispatch(
         req.shortlist, req.approvals, demo_fixture=req.demo_fixture,
         scope=req.scope, project_name=req.project_name,
-        tender=req.tender, tender_id=_tender_ref(req.project_name), workspace=workspace,
+        tender=req.tender, tender_id=ref, workspace=workspace,
+        precomposed=_complete_draft_overrides(req.draft_overrides),
+        record_registry=False,
     )
     dispatch = _apply_draft_overrides(dispatch, req.draft_overrides)
-    return send_bundles(dispatch, dry_run=req.dry_run) if req.send else dispatch
+    if not req.send:
+        return dispatch
+    outbox_path = (
+        workspace.artifacts_dir(ref, create=True) / "outbox.json"
+        if workspace is not None else None
+    )
+    sent = send_bundles(
+        dispatch,
+        dry_run=req.dry_run,
+        **({"outbox_path": outbox_path} if outbox_path is not None else {}),
+    )
+    # A transport attempt is not a dispatch.  Register only messages SMTP confirms as sent; a
+    # dry-run/mock outbox and a per-firm send_failed result cannot create an "awaiting reply" row.
+    if workspace is not None:
+        for bundle in sent.bundles:
+            if bundle.status == DispatchStatus.SENT:
+                outbound_ref = reply_loop.make_ref(ref, bundle.firm_id, bundle.trade)
+                reply_loop.record_dispatch(
+                    workspace, outbound_ref, ref, bundle.firm_id, bundle.trade)
+    return sent
 
 
 # --- Relevant-document assembler + Gmail draft hand-off (direct API) --------
 class DispatchPlanRequest(BaseModel):
+    set_id: str = ""
     scope: ScopePackages | None = None
     approvals: dict[str, list[str]] = Field(default_factory=dict)
     project_name: str = ""
@@ -1098,6 +1231,7 @@ def post_dispatch_plan(req: DispatchPlanRequest) -> list[dict]:
     from pipeline.stage_03_dispatch.attachments import build_attachments
     from pipeline.stage_03_dispatch.drafts import plan_for_firms
 
+    _validate_client_dispatch(req.set_id, req.approvals, req.scope)
     workspace = None if demo_mode() else Workspace()
     ref = _tender_ref(req.project_name)   # ONE identity for every artifact this handler touches
     if workspace is not None and req.scope is not None:
@@ -1119,6 +1253,7 @@ class DraftFailure(BaseModel):
     credential, API error). Surfaced, never a 500 — the enquiry stays in the outbox."""
 
     firm_id: str
+    trade: str = ""
     reason: str
 
 
@@ -1128,7 +1263,18 @@ class DraftRecipient(BaseModel):
     source has an address — that firm is reported in ``failed``."""
 
     firm_id: str
+    trade: str = ""
     to: str = ""
+
+
+class DraftTarget(BaseModel):
+    """One exact Gmail draft result. Firm id alone is ambiguous when a firm prices two packages."""
+
+    firm_id: str
+    trade: str
+    draft_id: str = ""
+    ref: str = ""
+    existing: bool = False
 
 
 class DispatchDraftsResponse(BaseModel):
@@ -1137,11 +1283,55 @@ class DispatchDraftsResponse(BaseModel):
     the outbox (a Gmail failure never loses the assembled work; drafting can simply be run again)."""
 
     drafted: list[str] = Field(default_factory=list)   # firm ids with a Gmail draft created
+    drafted_pairs: list[DraftTarget] = Field(default_factory=list)
     failed: list[DraftFailure] = Field(default_factory=list)
     recipients: list[DraftRecipient] = Field(default_factory=list)  # resolved To per firm
     outbox_written: bool = True
     message: str = ""  # top-level actionable notice (Gmail unconfigured / DEMO), "" when all good
     bundles: list[DispatchBundle] = Field(default_factory=list)
+
+
+class PreparedDraft(BaseModel):
+    """One reviewed enquiry recovered from this tender's durable local outbox."""
+
+    firm_id: str
+    trade: str
+    subject: str
+    body: str
+    status: str = "prepared"
+
+
+@app.get("/dispatch/prepared/{set_id}")
+def get_prepared_dispatch_drafts(set_id: str) -> dict:
+    """Reload-safe reviewed drafts for one tender, latest edit per exact firm/package pair.
+
+    The modal state used to die with the browser. Retrying after a refresh therefore recomposed
+    new prose and could evade content-based Gmail idempotency, even though the exact reviewed text
+    was already frozen locally. This read returns text only; attachment blobs stay in the outbox.
+    """
+    from db.outbox import read_outbox
+
+    ref = _tender_ref(set_id)
+    path = Workspace().artifacts_dir(ref, create=False) / "outbox.json"
+    latest: dict[tuple[str, str], PreparedDraft] = {}
+    for record in read_outbox(path):
+        firm_id = str(record.get("firm_id", "")).strip()
+        trade = str(record.get("trade", "")).strip()
+        subject = str(record.get("email_subject", ""))
+        body = str(record.get("email_body", ""))
+        if not (firm_id and trade and subject.strip() and body.strip()):
+            continue
+        latest[(trade, firm_id)] = PreparedDraft(
+            firm_id=firm_id,
+            trade=trade,
+            subject=subject,
+            body=body,
+            status=str(record.get("status", "prepared")),
+        )
+    return {
+        "set_id": ref,
+        "drafts": [draft.model_dump() for draft in latest.values()],
+    }
 
 
 @app.post("/dispatch/drafts", response_model=DispatchDraftsResponse)
@@ -1151,23 +1341,83 @@ def post_dispatch_drafts(req: DispatchRequest) -> DispatchDraftsResponse:
     human gate approves the plan first, and holds after: drafts only, never a send. A Gmail
     failure returns partial success (``failed`` + ``message``), never a 500 — the enquiries are
     already prepared in the outbox and can be drafted again. Sync handler."""
-    import re as _re
-
     from pipeline.stage_03_dispatch.drafts import assemble_firm_attachments, create_gmail_drafts, plan_for_firms
     from pipeline.stage_03_dispatch.relevant_docs import apply_attachment_overrides
     from rules_engine.taxonomy import base_trade
 
+    _validate_client_dispatch(req.set_id, req.approvals, req.scope, req.shortlist)
+    if req.set_id and not demo_mode():
+        expected = {
+            (trade, firm_id)
+            for trade, firm_ids in req.approvals.items()
+            for firm_id in firm_ids
+        }
+        if not expected:
+            raise HTTPException(status_code=400, detail="Select at least one firm before drafting.")
+        reviewed = set(_complete_draft_overrides(req.draft_overrides))
+        missing_review = sorted(expected - reviewed)
+        if missing_review:
+            named = ", ".join(f"{trade}/{firm}" for trade, firm in missing_review)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Review a non-empty subject and body for every selected enquiry before Gmail "
+                    f"drafting. Missing review: {named}."
+                ),
+            )
     workspace = None if demo_mode() else Workspace()
     ref = _tender_ref(req.project_name)   # the SAME identity the preview resolved
     dispatch = build_dispatch(
         req.shortlist, req.approvals, demo_fixture=req.demo_fixture, scope=req.scope,
         project_name=req.project_name, tender=req.tender, tender_id=ref, workspace=workspace,
+        precomposed=_complete_draft_overrides(req.draft_overrides),
+        record_registry=False,
     )
     dispatch = _apply_draft_overrides(dispatch, req.draft_overrides)
 
     ws = workspace or Workspace()
+    index_error = ""
+    if not demo_mode() and req.scope is not None and req.scope.packages:
+        from bridge.doc_index_state import doc_index_state
+
+        state = doc_index_state(ref)
+        if not state["exists"] or state["stale"]:
+            index_error = state["warning"] or (
+                f"The document index for {state['tender_slug']!r} is not ready. Re-run the scope "
+                "split before creating Gmail drafts."
+            )
     plans = plan_for_firms(req.scope, req.approvals, tender_id=ref, workspace=ws,
                            spec_map=_confirmed_spec_map(ref))
+    if req.set_id and not demo_mode():
+        selected_trades = {trade for trade, firm_ids in req.approvals.items() if firm_ids}
+        planless = sorted(
+            trade for trade in selected_trades
+            if trade not in plans or not plans[trade].attachments
+        )
+        if planless:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Every selected package needs an attachment plan before Gmail drafting. "
+                    f"Missing plan: {', '.join(planless)}."
+                ),
+            )
+        warned = sorted(
+            trade for trade in selected_trades
+            if plans[trade].missing_specs or any(
+                flag == "scanned_whole" or "not_located" in flag or "substitut" in flag
+                for attachment in plans[trade].attachments
+                for flag in attachment.flags
+            )
+        )
+        if warned and not req.plan_warnings_acknowledged:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Review and acknowledge the missing, substituted, scanned, or unsliced "
+                    f"document warning(s) for: {', '.join(warned)}."
+                ),
+            )
     # The human gate's per-section remove/expand decisions — the assembled set matches exactly
     # what the person confirmed in the preview (keyed by package_key == the bundle's trade).
     overrides_by_key = {o.package_key: o for o in req.attachment_overrides}
@@ -1184,7 +1434,9 @@ def post_dispatch_drafts(req: DispatchRequest) -> DispatchDraftsResponse:
     # Every planned attachment whose source could not be found. It was skipped silently before, so
     # a draft with NOTHING attached was indistinguishable from a draft with everything attached —
     # the preview reads the doc index and never touches disk, so it showed the full set either way.
-    missing: list[str] = []
+    # Gmail's message limit includes MIME/base64 overhead. 18 MiB raw leaves conservative room
+    # below the 25 MiB message ceiling for headers, boundaries and encoding.
+    max_raw_attachment_bytes = 18 * 1024 * 1024
     try:
         drafts: list[dict] = []
         for b in dispatch.bundles:
@@ -1192,25 +1444,100 @@ def post_dispatch_drafts(req: DispatchRequest) -> DispatchDraftsResponse:
             if plan is not None and b.trade in overrides_by_key:
                 ov = overrides_by_key[b.trade]
                 plan = apply_attachment_overrides(plan, removed=ov.removed, whole=ov.whole)
+            missing_for_draft: list[str] = []
             attachments = assemble_firm_attachments(
-                plan, ws, req.project_name, b.trade, on_note=missing.append) if plan else []
-            ref_m = _re.search(r"\[SiteSource Ref:\s*([^\]]+)\]", b.email_subject)
+                plan, ws, req.project_name, b.trade,
+                on_note=missing_for_draft.append,
+            ) if plan else []
+            # Correlation identity is structural. Never try to recover it from prose a person can
+            # edit; the exact same canonical function created the subject tag above.
+            correlation_ref = reply_loop.make_ref(ref, b.firm_id, b.trade)
             # Recipient chain: address-book override for (firm, trade), else the firm's registered
             # enquiry_email, else empty (reported in `failed`, never a silent empty To). The
             # GMAIL_TEST_RECIPIENT override, when set, wins over the whole chain (live-testing only).
             resolved = store.recipient_email(conn, b.firm_id, base_trade(b.trade)) or ""
             to = test_recipient or resolved
+            preflight_error = ""
+            strict_client_preflight = bool(req.set_id and not demo_mode())
+            if plan is None and strict_client_preflight:
+                preflight_error = f"Draft blocked because {b.trade!r} has no attachment plan."
+            elif missing_for_draft and not demo_mode():
+                gone = "; ".join(dict.fromkeys(missing_for_draft))
+                preflight_error = f"Draft blocked because planned attachment(s) are missing: {gone}."
+            else:
+                raw_bytes = sum(
+                    len(base64.b64decode(str(att.get("content_b64", "")), validate=True))
+                    for att in attachments
+                )
+                if not demo_mode() and raw_bytes > max_raw_attachment_bytes:
+                    preflight_error = (
+                        f"Draft blocked because its attachments total {raw_bytes / (1024 * 1024):.1f} MiB; "
+                        "reduce the bundle below 18 MiB so the encoded Gmail message stays within "
+                        "Gmail's size limit."
+                    )
             drafts.append({
-                "firm_id": b.firm_id, "to": to, "subject": b.email_subject, "body": b.email_body,
-                "ref": ref_m.group(1).strip() if ref_m else "", "attachments": attachments,
+                "firm_id": b.firm_id, "firm_name": b.firm_name, "trade": b.trade, "to": to,
+                "subject": b.email_subject, "body": b.email_body,
+                "ref": correlation_ref, "attachments": attachments,
+                "preflight_error": preflight_error,
             })
     finally:
         conn.close()
 
-    drafted_ids: list[str] = []
-    failures: list[DraftFailure] = []
+    # A Gmail outage must leave the exact reviewed draft and materialised attachments recoverable,
+    # not merely a response flag claiming an outbox exists. Store per tender so tests and concurrent
+    # jobs cannot pollute the committed demo fixture or one another.
+    outbox_written = True
+    outbox_error = ""
+    outbox_path = ws.artifacts_dir(ref) / "outbox.json"
+    prepared_records: list[dict] = []
+    try:
+        from db.outbox import record_prepared
+
+        prepared_records = record_prepared(drafts, outbox_path)
+        for draft, prepared in zip(drafts, prepared_records):
+            draft["idempotency_key"] = prepared["idempotency_key"]
+    except (OSError, ValueError) as exc:
+        outbox_written = False
+        outbox_error = f"The local outbox could not be written ({exc})."
+
+    drafted_targets = [
+        DraftTarget(
+            firm_id=record["firm_id"], trade=record["trade"],
+            draft_id=record.get("gmail_draft_id", ""), ref=record.get("ref", ""), existing=True,
+        )
+        for record in prepared_records
+        if record.get("status") == "drafted_gmail" and record.get("gmail_draft_id")
+    ]
+    existing_keys = {
+        record["idempotency_key"]
+        for record in prepared_records
+        if record.get("status") == "drafted_gmail" and record.get("gmail_draft_id")
+    }
+    raw_pending = [d for d in drafts if d.get("idempotency_key") not in existing_keys]
+    blocked_pending = [d for d in raw_pending if d.get("preflight_error")]
+    pending_drafts = [d for d in raw_pending if not d.get("preflight_error")]
+    drafted_ids: list[str] = [target.firm_id for target in drafted_targets]
+    failures: list[DraftFailure] = [
+        DraftFailure(
+            firm_id=d["firm_id"], trade=d["trade"], reason=str(d["preflight_error"]),
+        )
+        for d in blocked_pending
+    ]
     message = ""
-    if demo_mode():
+    if not outbox_written:
+        failures = [
+            DraftFailure(firm_id=d["firm_id"], trade=d["trade"], reason=outbox_error)
+            for d in drafts
+        ]
+        message = outbox_error
+    elif index_error:
+        failures.extend([
+            DraftFailure(firm_id=d["firm_id"], trade=d["trade"], reason=index_error)
+            for d in pending_drafts
+        ])
+        message = index_error
+    elif demo_mode():
         # DEMO stays fully offline: no Gmail import, no token read — the assembled bundles are
         # returned and the mock outbox remains the record.
         message = "DEMO mode — Gmail drafting is off; the enquiries are recorded in the mock outbox."
@@ -1222,17 +1549,50 @@ def post_dispatch_drafts(req: DispatchRequest) -> DispatchDraftsResponse:
         # sheet as a bid with no rates, and supersede the firm's genuine reply on the same
         # (firm_id, trade) key. A `-from:me` filter cannot help: here the operator is both sender
         # and recipient, so it would drop the genuine reply too.
-        raw_drafted, raw_failed = create_gmail_drafts(
-            drafts,
-            on_created=lambda rec: reply_loop.record_outbound(
-                ws, rec["message_id"], ref=rec["ref"], to=rec["to"]),
-        )
-        drafted_ids = raw_drafted
-        failures = [DraftFailure(**f) for f in raw_failed]
+        callback_errors: list[str] = []
+
+        def _record_created(rec: dict) -> None:
+            drafted_targets.append(DraftTarget(
+                firm_id=rec["firm_id"], trade=rec["trade"], draft_id=rec["draft_id"],
+                ref=rec["ref"], existing=False,
+            ))
+            try:
+                from db.outbox import mark_prepared_drafted
+
+                mark_prepared_drafted(
+                    rec["idempotency_key"], rec["draft_id"], rec["message_id"], outbox_path)
+                reply_loop.record_outbound(ws, rec["message_id"], ref=rec["ref"], to=rec["to"])
+            except (OSError, ValueError) as exc:
+                # Gmail already succeeded. Report the audit failure without converting a real
+                # draft into a false transport failure or throwing a 500 that invites a duplicate.
+                callback_errors.append(str(exc))
+            # Previewing no longer writes the dispatch registry.  A successful Gmail hand-off is
+            # the first moment this firm/package genuinely exists downstream.
+            if rec.get("ref") and rec.get("trade"):
+                try:
+                    reply_loop.record_dispatch(
+                        ws, rec["ref"], ref, rec["firm_id"], rec["trade"], state="drafted_gmail")
+                except (OSError, ValueError) as exc:
+                    callback_errors.append(str(exc))
+
+        raw_drafted, raw_failed = create_gmail_drafts(pending_drafts, on_created=_record_created)
+        drafted_ids.extend(raw_drafted)
+        failures.extend(DraftFailure(**f) for f in raw_failed)
+        if callback_errors:
+            outbox_written = False
+            message = (
+                "Gmail created the draft(s), but their local audit update failed — do not retry "
+                f"until the outbox is checked ({callback_errors[0]})."
+            )
         if failures and not drafted_ids:
             message = (
                 f"Gmail drafts unavailable — {failures[0].reason} "
                 "The enquiries are prepared in the outbox and can be drafted again."
+            )
+        elif failures and not message:
+            message = (
+                f"{len(failures)} enquiry draft(s) were blocked or failed; the successful drafts "
+                "are in Gmail and every reviewed enquiry remains in the local outbox."
             )
     # Belt and braces on the gate: the plan preview flags the substitution, and so does the
     # response that actually created the drafts. If the operator skipped the preview, this is the
@@ -1240,26 +1600,24 @@ def post_dispatch_drafts(req: DispatchRequest) -> DispatchDraftsResponse:
     swap = _substitution_notice(plans)
     if swap:
         message = f"{swap} {message}".strip() if message else swap
-    if missing:
-        # FIRST in the message: an enquiry that went out short is a worse fact than any other on
-        # this response, and the operator has to see it before deciding anything else.
-        gone = "; ".join(dict.fromkeys(missing))
-        message = (f"{len(missing)} planned attachment(s) could NOT be attached — {gone}. "
-                   + message).strip()
     if test_recipient:
         note = mailer_test_mode_notice(test_recipient, "draft")
         message = f"{note} {message}".strip() if message else note
-    drafted_set = set(drafted_ids)
+    drafted_set = {(target.trade, target.firm_id) for target in drafted_targets}
     bundles = [
-        b.model_copy(update={"status": DispatchStatus.DRAFTED_GMAIL}) if b.firm_id in drafted_set else b
+        b.model_copy(update={"status": DispatchStatus.DRAFTED_GMAIL})
+        if (b.trade, b.firm_id) in drafted_set else b
         for b in dispatch.bundles
     ]
     # The resolved recipient per firm (register enquiry_email or an operator override), so the gate
     # shows each "To:" — computed from the assembled drafts regardless of the Gmail outcome.
-    recipients = [DraftRecipient(firm_id=d["firm_id"], to=d["to"]) for d in drafts]
+    recipients = [
+        DraftRecipient(firm_id=d["firm_id"], trade=d["trade"], to=d["to"])
+        for d in drafts
+    ]
     return DispatchDraftsResponse(
-        drafted=drafted_ids, failed=failures, recipients=recipients,
-        outbox_written=True, message=message, bundles=bundles,
+        drafted=drafted_ids, drafted_pairs=drafted_targets, failed=failures, recipients=recipients,
+        outbox_written=outbox_written, message=message, bundles=bundles,
     )
 
 
@@ -1788,9 +2146,14 @@ class TenderRepliesResponse(BaseModel):
     # reason to hide a dispatched enquiry.
     dispatched: list[dict] = Field(default_factory=list)
     comparison_available: bool = False
+    # The authoritative, reload-safe comparison from every ACTIVE reply. The live desk must not
+    # POST its empty in-memory demo matrix to /level-all and replace this result with nothing.
+    levelled: list[LevelledBid] = Field(default_factory=list)
     # routed-unit package_key -> that unit's SoR item count (the denominator for a reply's coverage,
     # so the operator reads "31/31 H items priced" not a bare count). Empty when no scope is persisted.
     unit_totals: dict[str, int] = Field(default_factory=dict)
+    # Per routed unit, binds an award click to the exact active replies + canonical scope shown.
+    comparison_fingerprints: dict[str, str] = Field(default_factory=dict)
 
 
 def _firm_names(firm_ids: set[str]) -> dict[str, str]:
@@ -1830,17 +2193,30 @@ def get_tender_replies(slug: str) -> TenderRepliesResponse:
     # Migrate on load: re-key any stale reply stored under a non-routed-unit key (a pre-fix
     # misrouted entry) into the tender's real units, so the received join and comparison align.
     scope = load_scope(workspace, canonical)
+    if scope is None:
+        # The archive/client-BQ path persists its canonical split in SQLite, while the standalone
+        # procurement path persists scope.json in the workspace.  They are the same tender and
+        # must level on the same quantities.  Falling back here closes the seam without copying a
+        # second source of truth or making the bridge award and the Level screen disagree.
+        try:
+            from bridge.scope import load_scope as load_bridge_scope
+
+            scope = load_bridge_scope(canonical)
+        except Exception:  # noqa: BLE001 — an older tender may genuinely have neither store
+            scope = None
     if scope is not None:
         reply_loop.migrate_stale_replies(workspace, canonical, scope)
     records = reply_loop.tender_reply_records(workspace, canonical)
+    active_replies = reply_loop.tender_replies(workspace, canonical)
     own_ids = reply_loop.outbound_message_ids(workspace)
     active = [r for r in records if r.get("status") == "active"]
     replied = {(r["reply"].get("firm_id"), r["reply"].get("trade")) for r in active}  # aligned keys
-    mine = [d for d in reply_loop.outstanding_dispatches(workspace)
+    mine = [d for d in reply_loop.dispatch_records(workspace)
             if tender_slug(d["tender_id"]) == canonical]
     outstanding = [
         {"firm_id": d["firm_id"], "trade": d["trade"]}
-        for d in mine if (d["firm_id"], d["trade"]) not in replied
+        for d in mine
+        if d.get("state") == "sent" and (d["firm_id"], d["trade"]) not in replied
     ]
     names = _firm_names({d["firm_id"] for d in mine})
     dispatched = [
@@ -1848,9 +2224,16 @@ def get_tender_replies(slug: str) -> TenderRepliesResponse:
             "firm_id": d["firm_id"], "trade": d["trade"], "ref": d.get("ref", ""),
             "firm_name": names.get(d["firm_id"], d["firm_id"]),
             "received": (d["firm_id"], d["trade"]) in replied,
+            "state": d.get("state", "recorded"),
         }
         for d in mine
     ]
+    try:
+        from bridge.award import active_comparison
+
+        fingerprints = active_comparison(canonical)["fingerprints"]
+    except Exception:  # noqa: BLE001 — replies still render; award endpoint will name the gap
+        fingerprints = {}
     return TenderRepliesResponse(
         tender_slug=canonical,
         reply_count=len(active),
@@ -1867,7 +2250,9 @@ def get_tender_replies(slug: str) -> TenderRepliesResponse:
         outstanding=outstanding,
         dispatched=dispatched,
         comparison_available=reply_loop.comparison_file(workspace, canonical).is_file(),
+        levelled=level_bids(active_replies, scope),
         unit_totals=section_totals(scope) if scope is not None else {},
+        comparison_fingerprints=fingerprints,
     )
 
 
@@ -1894,7 +2279,13 @@ def post_withdraw_reply(slug: str, req: WithdrawReplyRequest) -> dict:
                          project_name=canonical, awaiting=awaiting, units=units, unit_items=unit_items)
     export_leveling_xlsx(levelled, replies, path=OUT_PATH, project_name=canonical,
                          awaiting=awaiting, units=units, unit_items=unit_items)
-    return {"withdrawn": True, "firm_id": req.firm_id, "package_key": req.package_key, "reply_count": len(replies)}
+    return {
+        "withdrawn": True,
+        "firm_id": req.firm_id,
+        "package_key": req.package_key,
+        "reply_count": len(replies),
+        "levelled": [bid.model_dump() for bid in levelled],
+    }
 
 
 @app.get("/tender/{slug}/comparison.xlsx")

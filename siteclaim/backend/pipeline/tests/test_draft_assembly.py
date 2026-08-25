@@ -107,7 +107,7 @@ def test_a_firm_with_no_contact_email_is_reported_never_silently_skipped():
     svc = StubService()
     drafted, failed = create_gmail_drafts([_draft(firm_id="F-NO-MAIL", to="")], service=svc)
     assert drafted == [] and svc.calls == []                          # nothing drafted with an empty To
-    assert failed == [{"firm_id": "F-NO-MAIL",
+    assert failed == [{"firm_id": "F-NO-MAIL", "trade": "",
                        "reason": "no contact email on file — add one in the address book (GET /contacts)"}]
 
 

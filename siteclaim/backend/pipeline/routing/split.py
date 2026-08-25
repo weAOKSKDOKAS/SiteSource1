@@ -21,11 +21,31 @@ from schemas.models import ScopePackages, TradeWorkPackage
 # this many items — a genuinely multi-section package; a focused package stays whole.
 SPLIT_MIN_SECTIONS = 3
 SPLIT_MIN_ITEMS = 60
+UNALLOCATED_SECTION = "__unallocated__"
 
 
 def should_split(pkg: TradeWorkPackage) -> bool:
-    """True when a package is big/varied enough that per-section routing is proposed."""
-    return len(pkg.sections) > SPLIT_MIN_SECTIONS or len(pkg.sor_items) > SPLIT_MIN_ITEMS
+    """True when a package is both multi-section and big/varied enough to split.
+
+    Item count alone used to rename a single-section package from ``trade`` to ``trade:H`` at item
+    61 even though there was nothing to divide. That invalidated stored routes at an arbitrary
+    volume threshold. Derive the real section universe first and require at least two units.
+    """
+    codes = {
+        (section.code or "").strip()
+        for section in pkg.sections
+        if (section.code or "").strip()
+    }
+    codes.update(
+        (getattr(item, "section", "") or "").strip()
+        for item in pkg.sor_items
+        if (getattr(item, "section", "") or "").strip()
+    )
+    if any(not (getattr(item, "section", "") or "").strip() for item in pkg.sor_items):
+        codes.add(UNALLOCATED_SECTION)
+    return len(codes) > 1 and (
+        len(codes) > SPLIT_MIN_SECTIONS or len(pkg.sor_items) > SPLIT_MIN_ITEMS
+    )
 
 
 def _summary(code: str, title: str, items: list) -> str:
@@ -69,6 +89,15 @@ def _cover_all_items(sections: list, items: list) -> list:
     """
     declared = {(s.code or "").strip() for s in sections}
     extra = [s for s in _sections_from_items(items) if s.code not in declared]
+    unallocated = [item for item in items if not (getattr(item, "section", "") or "").strip()]
+    if unallocated and UNALLOCATED_SECTION not in declared:
+        from schemas.models import SectionMeta
+
+        extra.append(SectionMeta(
+            code=UNALLOCATED_SECTION,
+            title="UNALLOCATED — REVIEW",
+            item_count=len(unallocated),
+        ))
     return list(sections) + extra
 
 
@@ -166,13 +195,10 @@ def _assert_every_item_routed(units: list[dict], scope: ScopePackages) -> None:
     if len(routed) != len(set(routed)):
         dupes = sorted({r for r in routed if routed.count(r) > 1})[:8]
         raise ValueError(f"route_units routed the same item into more than one unit: {dupes}")
-    # Only items that HAVE a section code. A SECTION-LESS item is legitimately unroutable in a
-    # split tender — there is no section to route it into — and the design surfaces it downstream as
-    # an EXTRA rather than inventing a unit for it (`stage_04_level/route_items.py`). What must
-    # never happen is an item WITH a code that no unit covers: that is a section the split forgot to
-    # declare, and its items vanish.
-    available = [it.item_ref for p in scope.packages for it in p.sor_items
-                 if (getattr(it, "section", "") or "").strip()]
+    # EVERY bill item. A section-less line is now placed in an explicit ``:__unallocated__`` review
+    # unit when its package splits; silently excluding it made the tender look smaller and could
+    # never be recovered downstream.
+    available = [it.item_ref for p in scope.packages for it in p.sor_items]
     missing = sorted(set(available) - set(routed))
     if missing:
         raise ValueError(
@@ -211,7 +237,14 @@ def route_units(scope: ScopePackages, *, split_keys: set[str] | None = None) -> 
             for sec in sections:
                 if not (sec.code or "").strip():
                     continue  # never route an empty-section unit (the section code is the unit)
-                items = [it for it in pkg.sor_items if (it.section or "") == sec.code]
+                items = [
+                    it for it in pkg.sor_items
+                    if (
+                        not (it.section or "").strip()
+                        if sec.code == UNALLOCATED_SECTION
+                        else (it.section or "").strip() == sec.code
+                    )
+                ]
                 if not items:
                     continue
                 summary = _summary(sec.code, sec.title, items)

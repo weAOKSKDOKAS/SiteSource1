@@ -25,6 +25,8 @@ fully offline, per the plan's fourth decision.
 
 from __future__ import annotations
 
+import re
+
 from pydantic import ConfigDict, Field
 
 from client_boq.boq.ask import Citation, Ground
@@ -50,12 +52,17 @@ ACTIONS: dict[str, tuple[str, str]] = {
     "register_sheets": ("site", "Register a site-plan sheet (two grid marks)"),
     "pick_road_access": ("site", "Pick the road-access point"),
     "group_holes": ("site", "Group the holes that drill alike"),
+    "review_routes": ("route", "Review self-perform and sublet routes"),
+    "manage_sourcing": ("sourcing", "Prepare and manage subcontract enquiries"),
+    "level_quotes": ("sourcing", "Level the current subcontract returns"),
     "review_carried_rates": ("price", "Look at the carried rates the revision changed"),
     "decide_conditions": ("price", "Decide the recorded site conditions"),
     "split_rig_moves": ("price", "Price the rig moves per class of site"),
     "settle_sweep": ("price", "Route the sweep's unbilled costs"),
     "price_items": ("price", "Price the unpriced items"),
     "review_offer": ("offer", "Review the offer letter and workbook"),
+    "review_combined_price": ("offer", "Review the combined final BQ"),
+    "final_approval": ("offer", "Take the final approval decision"),
 }
 
 
@@ -174,10 +181,11 @@ SYNTH_FIXTURE = "cases/client_boq/brain_briefing.json"
 #: Which ground families each focused read receives. Narrow on purpose: a read with room to be
 #: thorough beats one model drowning in everything at once — and the synthesis still sees all.
 READ_SLICES = {
-    "legals": {"meta", "gates", "register", "summary", "parts", "rfis"},
-    "scope": {"meta", "gates", "scope", "parts", "rfis"},
+    "legals": {"meta", "gates", "register", "summary", "parts", "rfis", "criteria"},
+    "scope": {"meta", "gates", "scope", "parts", "rfis", "company", "bid", "routes"},
     "site": {"meta", "site", "photos", "conditions", "log"},
-    "costing": {"meta", "gates", "costing", "bill", "sweep", "conditions"},
+    "costing": {"meta", "gates", "costing", "bill", "sweep", "conditions", "sourcing",
+                "awards", "combined", "submission"},
 }
 
 #: Source labels that every slice carries whatever state the tender is in — the tender's own name
@@ -260,8 +268,18 @@ def _grounded_citations(entries: list, ground: Ground) -> tuple[list[Citation], 
     for entry in entries:
         entry = entry if isinstance(entry, dict) else {}
         source = str(entry.get("source") or "")
-        if source in ground.sources:
-            kept.append(Citation(source=source, quote=str(entry.get("quote") or "")[:400]))
+        quote = str(entry.get("quote") or "")[:400]
+        comparable_quote = re.sub(r"\s+", " ", quote).strip().casefold()
+        comparable_source = re.sub(r"\s+", " ", ground.sources.get(source, "")).casefold()
+        # Very short labels (legacy fixtures often use "real") are not evidence passages. Keep
+        # compatibility for them, but a substantive quote must actually occur in the cited source.
+        if source in ground.sources and (
+            len(comparable_quote) < 8 or comparable_quote in comparable_source
+        ):
+            kept.append(Citation(source=source, quote=quote))
+        elif source in ground.sources:
+            dropped.append(
+                f"a citation quote was removed: its words do not occur in source {source!r}")
         else:
             dropped.append(
                 f"a citation was removed: {source or '(no source)'!r} is not among the "

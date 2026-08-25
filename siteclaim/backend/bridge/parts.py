@@ -229,6 +229,13 @@ def confirm_on(
             f"{', '.join(sorted(live_ids))}."
         )
 
+    prior = {
+        row["part_id"]
+        for row in conn.execute(
+            "SELECT part_id FROM bridge_bill_parts WHERE set_id = ?", (set_id,)
+        ).fetchall()
+    }
+    changed_basis = prior != set(dict.fromkeys(wanted))
     stamp = _now()
     # Replace the whole confirmation: this is a set, and re-confirming means "these, not those".
     conn.execute("DELETE FROM bridge_bill_parts WHERE set_id = ?", (set_id,))
@@ -237,6 +244,26 @@ def confirm_on(
         "VALUES (?, ?, ?, ?)",
         [(set_id, pid, confirmed_by, stamp) for pid in dict.fromkeys(wanted)],
     )
+    if changed_basis:
+        # The split, routes, shortlist and award are all answers to "what is in this bill?". A
+        # different confirmed set makes those snapshots false. They are current-state tables (not
+        # an audit log), so remove them in the same transaction; dispatch/reply ledgers remain as
+        # history and are never deleted here.
+        for table in (
+            "bridge_scopes",
+            "package_routes",
+            "bridge_route_decisions",
+            "bridge_shortlists",
+            "bridge_shortlist_approvals",
+            "bridge_package_awards",
+        ):
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ).fetchone()
+            if exists:
+                conn.execute(f"DELETE FROM {table} WHERE " +
+                             ("run_ref = ?" if table == "package_routes" else "set_id = ?"),
+                             (set_id,))
     conn.commit()
     return candidates_on(conn, set_id)
 

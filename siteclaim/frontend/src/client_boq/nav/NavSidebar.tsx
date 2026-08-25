@@ -47,6 +47,7 @@ export function NavSidebar({
   // bill rate, sits between them.
   const customise: NavItem[] = [
     { label: "Criteria library", short: "CL", surface: { kind: "screen", screen: "criteria" }, count: counts.criteria },
+    { label: "Company capabilities", short: "CP", surface: { kind: "screen", screen: "company" } },
     { label: "Pricing & rates", short: "PR", surface: { kind: "screen", screen: "rates" } },
     { label: "Costing model", short: "CM", surface: { kind: "screen", screen: "costing" } },
     { label: "Outputs & norms", short: "ON", surface: { kind: "screen", screen: "outputs" } },

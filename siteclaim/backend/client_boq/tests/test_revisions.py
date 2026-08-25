@@ -13,6 +13,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
+from bridge import bid
 from client_boq import models, store
 
 fitz = pytest.importorskip("fitz")  # PyMuPDF
@@ -269,7 +270,7 @@ def test_a_revision_reopens_the_verdicts_that_depended_on_it(client):
     set_id = _ingest(client)
     client.post("/client-boq/review/run", data={"project_name": "rev-demo", "set_id": set_id})
     register = client.get(f"/client-boq/review/register/{set_id}").json()
-    items = [i["item"] for i in register["register"]["items"]][:3]
+    items = [i["item"] for i in register["register"]["items"]]
     client.post("/client-boq/review/approve",
                 json={"set_id": set_id, "decisions": {str(i): "dismissed" for i in items},
                       "approved": True})
@@ -287,6 +288,46 @@ def test_a_revision_reopens_the_verdicts_that_depended_on_it(client):
     # Whether any line reopens depends on which part its clause came from, but the machinery must
     # report honestly either way, and never silently leave a verdict on rewritten wording.
     assert "reopened_register_items" in resp.json()
+
+
+def test_even_a_covering_letter_addendum_reopens_review_and_stales_bid(client):
+    """An accepted addendum can change instructions without replacing a part. A revision join alone
+    cannot see that event, so the document acceptance itself belongs to the signed basis."""
+    set_id = _ingest(client, "letter-only-basis")
+    client.post("/client-boq/review/run", data={"project_name": "letter-only-basis", "set_id": set_id})
+    items = client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
+    close = client.post("/client-boq/review/approve", json={
+        "set_id": set_id,
+        "decisions": {str(item["item"]): "dismissed" for item in items},
+        "approved": True,
+    })
+    assert close.status_code == 200 and close.json()["basis_current"] is True
+    first = bid.confirm_bid(set_id, bid.BID, decided_by="RL")
+    assert first["current"] is True
+
+    _send_addendum(client, set_id)
+    accepted = client.post("/client-boq/ingest/changes/approve", json={
+        "set_id": set_id, "doc_id": "doc-1", "mappings": [],
+    })
+    assert accepted.status_code == 200 and accepted.json()["revised"] == []
+    assert client.get(f"/client-boq/gate/{set_id}").json()["review_approved"] is False
+    docs = client.get(f"/client-boq/revisions/{set_id}").json()["documents"]
+    addendum = next(doc for doc in docs if doc["doc_id"] == "doc-1")
+    assert addendum["applied"] is True and addendum["applied_at"]
+    stale = bid.load_bid_decision(set_id)
+    assert stale and stale["current"] is False and "Re-review" in stale["stale_reason"]
+
+    # Re-reading and signing the new basis does not magically re-author the old Bid decision.
+    client.post("/client-boq/review/run", data={"project_name": "letter-only-basis", "set_id": set_id})
+    reread = client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
+    signed = client.post("/client-boq/review/approve", json={
+        "set_id": set_id,
+        "decisions": {str(item["item"]): "dismissed" for item in reread},
+        "approved": True,
+    })
+    assert signed.status_code == 200
+    assert bid.load_bid_decision(set_id)["current"] is False
+    assert bid.confirm_bid(set_id, bid.BID, decided_by="RL")["current"] is True
 
 
 # ---------------------------------------------------------------------------

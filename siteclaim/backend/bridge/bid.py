@@ -90,14 +90,21 @@ def ensure_bid_table(conn: sqlite3.Connection) -> None:
             rationale    TEXT NOT NULL DEFAULT '',         -- REQUIRED for 'no_bid' and 'clarify'
             factors_json TEXT NOT NULL DEFAULT '{}',       -- the HUMAN's strategic factors
             decided_by   TEXT NOT NULL DEFAULT 'operator',
-            decided_at   TEXT NOT NULL
+            decided_at   TEXT NOT NULL,
+            -- Exact review/tender/criteria basis visible when the human made this decision.
+            basis_hash   TEXT NOT NULL DEFAULT ''
         );
         """
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(bridge_bid_decisions)")}
+    if "basis_hash" not in columns:
+        conn.execute(
+            "ALTER TABLE bridge_bid_decisions ADD COLUMN basis_hash TEXT NOT NULL DEFAULT ''"
+        )
     conn.commit()
 
 
-def _decision_row(row: sqlite3.Row) -> dict:
+def _decision_row(row: sqlite3.Row, conn: sqlite3.Connection) -> dict:
     try:
         factors = json.loads(row["factors_json"] or "{}")
     except (TypeError, ValueError):
@@ -105,10 +112,39 @@ def _decision_row(row: sqlite3.Row) -> dict:
         # rather than dropped: losing somebody's stated reasoning silently is worse than showing
         # that it is unreadable.
         factors = {"_unreadable": row["factors_json"]}
+    from client_boq import store as cb_store
+
+    basis = row["basis_hash"] or ""
+    review = cb_store.review_approval_state(conn, row["set_id"])
+    current_basis = review["current_basis_hash"]
+    # No review evidence at all is the compatibility seam for an isolated historical/unit-test
+    # decision. A real tender has a non-empty basis and therefore must match a current sign-off.
+    current = not current_basis or bool(
+        review["approved"] and basis and basis == current_basis
+    )
+    stale_reason = ""
+    if not current:
+        if not review["approved"]:
+            stale_reason = (
+                "The review sign-off is missing or belongs to an earlier tender/criteria basis. "
+                "Re-review and close the register, then record Bid/No-Bid again."
+            )
+        elif not basis:
+            stale_reason = (
+                "This Bid/No-Bid record predates basis tracking. Record the decision again against "
+                "the current approved review."
+            )
+        else:
+            stale_reason = (
+                "The tender documents, accepted addenda, criteria library or review findings changed "
+                "after this Bid/No-Bid decision. Record the decision again."
+            )
     return {
         "set_id": row["set_id"], "verdict": row["verdict"],
         "rationale": row["rationale"] or "", "factors": factors,
         "decided_by": row["decided_by"] or "operator", "decided_at": row["decided_at"] or "",
+        "basis_hash": basis, "current_basis_hash": current_basis,
+        "current": current, "stale_reason": stale_reason,
     }
 
 
@@ -135,20 +171,26 @@ def confirm_bid(set_id: str, verdict: str, rationale: str = "",
     conn = bridge_conn()
     try:
         ensure_bid_table(conn)
+        from client_boq import store as cb_store
+        basis_hash = cb_store.review_basis_hash(conn, ref)
         conn.execute(
             """
             INSERT INTO bridge_bid_decisions
-                (set_id, verdict, rationale, factors_json, decided_by, decided_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (set_id, verdict, rationale, factors_json, decided_by, decided_at, basis_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(set_id) DO UPDATE SET
                 verdict = excluded.verdict, rationale = excluded.rationale,
                 factors_json = excluded.factors_json,
-                decided_by = excluded.decided_by, decided_at = excluded.decided_at
+                decided_by = excluded.decided_by, decided_at = excluded.decided_at,
+                basis_hash = excluded.basis_hash
             """,
-            (ref, verdict, text, json.dumps(factors or {}), decided_by, _now()),
+            (ref, verdict, text, json.dumps(factors or {}), decided_by, _now(), basis_hash),
         )
         conn.commit()
-        return load_bid_decision(ref) or {}
+        row = conn.execute(
+            "SELECT * FROM bridge_bid_decisions WHERE set_id = ?", (ref,)
+        ).fetchone()
+        return _decision_row(row, conn) if row else {}
     finally:
         conn.close()
 
@@ -163,7 +205,7 @@ def load_bid_decision(set_id: str) -> Optional[dict]:
             return None
         row = conn.execute(
             "SELECT * FROM bridge_bid_decisions WHERE set_id = ?", (ref,)).fetchone()
-        return _decision_row(row) if row else None
+        return _decision_row(row, conn) if row else None
     finally:
         conn.close()
 
@@ -243,7 +285,11 @@ def _register_signals(conn: sqlite3.Connection, set_id: str) -> tuple[dict, dict
     still_open = {cb_models.STATUS_CANDIDATE, cb_models.STATUS_UNRESOLVED,
                   cb_models.STATUS_UNCOVERED, cb_models.STATUS_CITATION_FAILED,
                   cb_models.STATUS_RULE_FLAGGED}
-    scope = [d for d in items if d.source == cb_models.SOURCE_SCOPE_ALIGNMENT]
+    # A scope finding a person dismissed or confirmed is no longer an OPEN gap.  Counting every
+    # historical scope row made the brief recommend CLARIFY forever, even after the register was
+    # settled.
+    scope = [d for d in items
+             if d.source == cb_models.SOURCE_SCOPE_ALIGNMENT and d.status in still_open]
     departures = {
         "total": len(items),
         # UNRESOLVED means nobody has ruled on it yet — a candidate the human has not judged, a
@@ -347,6 +393,12 @@ def recommend(signals: dict) -> dict:
     clarifications = signals.get("open_clarifications", {}).get("count", 0)
     if clarifications:
         reasons.append(f"{clarifications} clarification(s) still with the client")
+
+    unresolved = signals.get("departures", {}).get("unresolved", UNKNOWN)
+    if unresolved == UNKNOWN:
+        reasons.append("the unresolved-departure count is unknown because no register was read")
+    elif unresolved:
+        reasons.append(f"{unresolved} unresolved departure/register line(s)")
 
     gaps = signals.get("scope_gaps", {})
     if gaps.get("inputs_missing"):

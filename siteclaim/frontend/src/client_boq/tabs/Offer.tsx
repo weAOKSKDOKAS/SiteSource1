@@ -21,6 +21,7 @@ import { api, isNotYet, readFailure } from "../api";
 import type {
   BridgeCombinedPricing,
   BridgeSubmissionState,
+  FinalPricingState,
   LetterAppendixItem,
   LetterResponse,
 } from "../types";
@@ -45,6 +46,7 @@ export function OfferTab({
   const [view, setView] = usePersisted<"structured" | "markdown">(
     `offerView.${data.setId}`, "structured");
   const [copied, setCopied] = useState(false);
+  const finalPricing = data.submission?.final_pricing ?? null;
 
   useEffect(() => {
     let live = true;
@@ -84,6 +86,29 @@ export function OfferTab({
   // a step you have not reached; "priced with the costing engine" is a gap in THIS screen, and
   // sending that estimator to Price — whose own next-action line then points back here — was a
   // closed loop with the way out on neither side.
+  if (!letter && data.hasBill && finalPricing) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-[980px] p-[18px]">
+          <FinalPricingPanel
+            setId={data.setId}
+            pricing={finalPricing}
+            onError={onError}
+            onRefresh={onRefresh}
+          />
+          <div className="mt-4">
+            <SubmitPanel
+              data={data}
+              doc={null}
+              finalPricing={finalPricing}
+              onError={onError}
+              onRefresh={onRefresh}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (!data.hasEstimate && !letter && data.hasBill) {
     return (
       <WaitingOn title="This tender was priced with the costing engine">
@@ -133,7 +158,22 @@ export function OfferTab({
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] p-[18px]">
           {/* --- approval + submission: the last human gate before it goes out --- */}
-          <SubmitPanel data={data} doc={doc} onError={onError} onRefresh={onRefresh} />
+          <FinalPricingPanel
+            setId={data.setId}
+            pricing={finalPricing}
+            onError={onError}
+            onRefresh={onRefresh}
+          />
+
+          <div className="mt-4">
+            <SubmitPanel
+              data={data}
+              doc={doc}
+              finalPricing={finalPricing}
+              onError={onError}
+              onRefresh={onRefresh}
+            />
+          </div>
 
           {/* --- node 43: the WHOLE tender, both engines, gaps named --- */}
           <CombinedPanel setId={data.setId} />
@@ -311,12 +351,12 @@ export function OfferTab({
 
           <div className="mt-5 rounded-cb-card border border-cb-border bg-cb-panel px-4 py-3">
             <div className="font-cb-mono text-[10px] font-semibold tracking-cb-label text-cb-faint">
-              THIS IS A DRAFT
+              REVERSIBLE UNTIL YOU SEND IT
             </div>
             <p className="mt-1 font-cb-sans text-[10.5px] leading-[1.55] text-cb-muted">
-              Nothing here sends it — this product has no transmit path at all. Copy it out, edit it
-              on your own letterhead, and check every drafted condition before it goes anywhere. The
-              price came from the estimate; the prose did not.
+              SiteSource creates a Gmail draft only. Review the recipient, attachments and every
+              condition in Gmail before you send it; sending remains your act. The client BQ is
+              bound to the approved price revision and excludes internal cost and margin fields.
             </p>
           </div>
         </div>
@@ -365,6 +405,165 @@ function Bullets({ items }: { items: string[] }) {
   );
 }
 
+function FinalPricingPanel({
+  setId,
+  pricing,
+  onError,
+  onRefresh,
+}: {
+  setId: string;
+  pricing: FinalPricingState | null;
+  onError: (message: string) => void;
+  onRefresh?: () => Promise<void> | void;
+}) {
+  const [building, setBuilding] = useState(false);
+  if (!pricing) {
+    return (
+      <section className="rounded-cb-card border border-cb-amber bg-cb-negotiated/40 p-[14px]">
+        <SectionLabel>FINAL BQ</SectionLabel>
+        <p className="mt-1 font-cb-sans text-[11px] text-cb-ink-text">
+          No authoritative combined BQ can be read yet. Import and price the client BQ, confirm
+          every route, and award every sublet package.
+        </p>
+      </section>
+    );
+  }
+
+  const { live, latest, stale } = pricing;
+  const currentSaved = latest && !stale && latest.input_hash === live.input_hash ? latest : null;
+  const build = async () => {
+    setBuilding(true);
+    try {
+      await api.bridge.buildFinalPricing(setId);
+      await onRefresh?.();
+    } catch (e: unknown) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBuilding(false);
+    }
+  };
+
+  return (
+    <section className="rounded-cb-card border border-cb-border-strong bg-cb-page p-[14px]">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <SectionLabel>AUTHORITATIVE FINAL BQ</SectionLabel>
+            <Chip className={cx(
+              "font-cb-mono text-[10px]",
+              live.ready_for_approval
+                ? "bg-cb-ok-tint text-cb-ok-dark"
+                : "bg-cb-bad-tint text-cb-bad-dark",
+            )}>
+              {live.ready_for_approval ? "READY TO FREEZE" : `${live.blockers.length} BLOCKER(S)`}
+            </Chip>
+            {stale && (
+              <Chip className="bg-cb-negotiated text-cb-amber font-cb-mono text-[10px]">
+                SAVED REVISION IS STALE
+              </Chip>
+            )}
+          </div>
+          <p className="mt-1 max-w-[690px] font-cb-sans text-[10.5px] leading-[1.5] text-cb-muted">
+            Every client BQ row appears once. Self-perform rows come from the build-up; sublet rows
+            use the awarded unit rate on the client quantity. Comparison-only peer values never
+            enter this total.
+          </p>
+        </div>
+        <div className="text-right">
+          <div className="font-cb-mono text-[10px] text-cb-faint">LIVE TENDER TOTAL</div>
+          <div className="font-cb-mono text-[19px] font-semibold text-cb-ink-text">
+            {live.currency} {money(live.tender_total)}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {[
+          ["Self-perform sell", live.self_perform_sell_total],
+          ["Sublet sell", live.sublet_sell_total],
+          ["Client-fixed", live.client_fixed_total],
+          ["Known cost", live.known_cost_total],
+        ].map(([label, value]) => (
+          <div key={String(label)} className="rounded-cb-btn border border-cb-divider bg-cb-panel px-2.5 py-2">
+            <div className="font-cb-mono text-[9px] text-cb-faint">{label}</div>
+            <div className="mt-0.5 font-cb-mono text-[11px] font-semibold text-cb-ink-text">
+              {money(Number(value ?? 0))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {live.blockers.map((message, index) => (
+        <p key={index} className="mt-1.5 rounded-cb-btn border-l-[3px] border-l-cb-bad bg-cb-bad-tint/50 px-2.5 py-1 font-cb-sans text-[10.5px] leading-[1.5] text-cb-bad-dark">
+          {message}
+        </p>
+      ))}
+      {live.warnings.map((message, index) => (
+        <p key={index} className="mt-1.5 rounded-cb-btn border-l-[3px] border-l-cb-amber bg-cb-negotiated/40 px-2.5 py-1 font-cb-sans text-[10.5px] leading-[1.5] text-cb-ink-text">
+          {message}
+        </p>
+      ))}
+
+      <div className="mt-3 max-h-[360px] overflow-auto rounded-cb-btn border border-cb-divider">
+        <table className="w-full min-w-[820px] text-left">
+          <thead className="sticky top-0 bg-cb-panel">
+            <tr className="font-cb-mono text-[9px] uppercase tracking-cb-chip text-cb-faint">
+              <th className="px-2 py-1.5">Ref</th>
+              <th className="px-2 py-1.5">Description</th>
+              <th className="px-2 py-1.5">Route / source</th>
+              <th className="px-2 py-1.5 text-right">Qty</th>
+              <th className="px-2 py-1.5 text-right">Rate</th>
+              <th className="px-2 py-1.5 text-right">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {live.rows.map((row) => (
+              <tr key={row.row_key} className={cx(
+                "border-t border-cb-divider font-cb-sans text-[10.5px]",
+                Boolean(row.blockers.length) && "bg-cb-bad-tint/30",
+              )}>
+                <td className="px-2 py-1.5 font-cb-mono text-cb-ink-text">{row.full_ref}</td>
+                <td className="max-w-[360px] px-2 py-1.5 text-cb-body">{row.description}</td>
+                <td className="px-2 py-1.5 text-cb-muted">
+                  {row.route || "undecided"} · {row.firm_name || row.sell_source || row.cost_source || "—"}
+                </td>
+                <td className="px-2 py-1.5 text-right font-cb-mono">{row.qty ?? "—"} {row.unit}</td>
+                <td className="px-2 py-1.5 text-right font-cb-mono">{row.rate_to_submit == null ? "—" : money(row.rate_to_submit)}</td>
+                <td className="px-2 py-1.5 text-right font-cb-mono font-semibold">{row.amount == null ? "—" : money(row.amount)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button variant="brass" onClick={() => void build()} disabled={building}>
+          {building ? "Freezing…" : currentSaved ? `Rebuild ${currentSaved.revision_id}` : "Freeze this final BQ"}
+        </Button>
+        {currentSaved && (
+          <>
+            <a href={api.bridge.finalPricingWorkbookUrl(setId, currentSaved.revision_id, "client")}
+               className="cb-press rounded-cb-btn border border-cb-border-strong bg-white px-3 py-2 font-cb-sans text-[11px] font-medium text-cb-ink-text">
+              Client priced BQ
+            </a>
+            <a href={api.bridge.finalPricingWorkbookUrl(setId, currentSaved.revision_id, "internal")}
+               className="cb-press rounded-cb-btn border border-cb-border-strong bg-white px-3 py-2 font-cb-sans text-[11px] font-medium text-cb-ink-text">
+              Internal audit workbook
+            </a>
+            <a href={api.bridge.finalOfferUrl(setId, currentSaved.revision_id)}
+               className="cb-press rounded-cb-btn border border-cb-border-strong bg-white px-3 py-2 font-cb-sans text-[11px] font-medium text-cb-ink-text">
+              Offer draft
+            </a>
+            <span className="font-cb-mono text-[10px] text-cb-muted">
+              {currentSaved.revision_id} · BQ rev {currentSaved.bq_rev}
+            </span>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // The back of the funnel: final approval, then submission (nodes 46–48).
 // ---------------------------------------------------------------------------
@@ -406,27 +605,39 @@ function CheckLine({ ok, label, detail }: { ok: boolean; label: string; detail: 
 function SubmitPanel({
   data,
   doc,
+  finalPricing,
   onError,
   onRefresh,
 }: {
   data: SetData;
-  doc: Doc;
+  doc: Doc | null;
+  finalPricing: FinalPricingState | null;
   onError: (message: string) => void;
   onRefresh?: () => Promise<void> | void;
 }) {
   const state: BridgeSubmissionState | null = data.submission;
   const approval = state?.approval ?? null;
   const submission = state?.submission ?? null;
-  const isApproved = approval?.verdict === "approve";
+  const isApproved = approval?.verdict === "approve" && Boolean(state?.approval_current);
+  const currentRevision = finalPricing?.latest && !finalPricing.stale
+    && finalPricing.latest.input_hash === finalPricing.live.input_hash
+    ? finalPricing.latest
+    : null;
 
   const [rationale, setRationale] = useState("");
   const [proof, setProof] = useState("");
-  const [busy, setBusy] = useState<"" | "approve" | "revise" | "submit">("");
+  const [recipient, setRecipient] = useState("");
+  const [draftSubject, setDraftSubject] = useState("");
+  const [draftBody, setDraftBody] = useState("");
+  const [draftNotice, setDraftNotice] = useState("");
+  const [busy, setBusy] = useState<"" | "approve" | "revise" | "draft" | "submit">("");
 
   const reviewApproved = data.gates.review;
 
   // The final-review checklist, surfaced from what already exists. Deterministic reads — no model.
-  const departures = doc.appendix.filter((a) => a.source === "register").length;
+  const departures = doc?.appendix.filter((a) => a.source === "register").length ?? 0;
+  const exclusions = doc?.exclusions.length ?? 0;
+  const finalReady = Boolean(currentRevision?.ready_for_approval);
   const checks = [
     { ok: reviewApproved, label: "Review register approved",
       detail: reviewApproved
@@ -441,19 +652,24 @@ function SubmitPanel({
         : data.scope
           ? "a scope is drafted but nobody has approved it (Scope tab)"
           : "no scope of record yet (Scope tab)" },
-    { ok: doc.price > 0, label: "Price present",
-      detail: doc.price > 0 ? `${doc.price_str || money(doc.price)} from the estimate`
-        : "the letter carries no price" },
+    { ok: finalReady, label: "Final BQ revision ready",
+      detail: finalReady
+        ? `${currentRevision?.revision_id} · ${currentRevision?.currency} ${money(currentRevision?.tender_total ?? 0)}`
+        : finalPricing?.live.blockers.length
+          ? `${finalPricing.live.blockers.length} blocker(s) remain above`
+          : "freeze the current item-by-item final BQ above" },
     // NOT hardcoded true any more. A tick beside "Confirmed departures & exclusions" on a letter
     // with zero of each said the same thing about a tender somebody worked through and one where
     // the register was never read, on the last checklist before Submit. Zero of both is a state to
     // look at, not one to tick.
-    { ok: departures > 0 || doc.exclusions.length > 0, label: "Confirmed departures & exclusions",
-      detail: `${departures} confirmed departure(s), ${doc.exclusions.length} exclusion(s) in the letter` },
+    { ok: Boolean(doc) && (departures > 0 || exclusions > 0), label: "Confirmed departures & exclusions",
+      detail: doc
+        ? `${departures} confirmed departure(s), ${exclusions} exclusion(s) in the letter`
+        : "use the reviewed register and final offer attachment; no legacy letter was assembled" },
   ];
 
   const run = async (
-    kind: "approve" | "revise" | "submit", fn: () => Promise<unknown>,
+    kind: "approve" | "revise" | "draft" | "submit", fn: () => Promise<unknown>,
   ) => {
     setBusy(kind);
     try {
@@ -634,8 +850,9 @@ function SubmitPanel({
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <Button
               variant="brass"
-              disabled={busy !== ""}
-              onClick={() => void run("approve", () => api.bridge.finalApproval(data.setId, "approve"))}
+              disabled={busy !== "" || !currentRevision?.ready_for_approval}
+              onClick={() => void run("approve", () => api.bridge.finalApproval(
+                data.setId, "approve", "", undefined, currentRevision?.revision_id ?? ""))}
             >
               {busy === "approve" ? "Recording…" : "Approve for submission"}
             </Button>
@@ -657,13 +874,60 @@ function SubmitPanel({
       ) : (
         <div className="mt-3 rounded-cb-card border border-cb-border bg-cb-page p-3">
           <div className="font-cb-mono text-[10px] font-semibold tracking-cb-label text-cb-faint">
-            SUBMIT — FREEZE THIS VERSION
+            CREATE THE CLIENT DRAFT · THEN RECORD WHAT WENT OUT
           </div>
           <p className="mt-1 font-cb-sans text-[10.5px] leading-[1.5] text-cb-muted">
-            Submitting snapshots the letter above and its price as the record of what went out. A
-            later estimate edit never changes a recorded submission — recording again overwrites
-            this record with a new snapshot, so what is on screen when you press is what is kept.
+            Gmail receives a draft only — never an automatic send. It carries the approved client
+            priced BQ and offer, with no internal costs, firms or margin. After you review and send
+            it in Gmail or the client portal, record the proof separately below.
           </p>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <input
+              value={recipient}
+              onChange={(e) => setRecipient(e.target.value)}
+              placeholder="Client / main contractor email"
+              className="w-full rounded-cb-btn border border-cb-border-strong bg-white px-2.5 py-1.5 font-cb-sans text-[11px] text-cb-ink-text"
+            />
+            <input
+              value={draftSubject}
+              onChange={(e) => setDraftSubject(e.target.value)}
+              placeholder="Subject (leave blank for the safe default)"
+              className="w-full rounded-cb-btn border border-cb-border-strong bg-white px-2.5 py-1.5 font-cb-sans text-[11px] text-cb-ink-text"
+            />
+          </div>
+          <textarea
+            value={draftBody}
+            onChange={(e) => setDraftBody(e.target.value)}
+            placeholder="Cover email (leave blank for the revision-bound default)"
+            rows={3}
+            className="mt-2 w-full rounded-cb-btn border border-cb-border-strong bg-white px-2.5 py-1.5 font-cb-sans text-[11px] leading-relaxed text-cb-ink-text"
+          />
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <Button
+              variant="brass"
+              disabled={busy !== "" || !recipient.trim() || !currentRevision}
+              onClick={() => void run("draft", async () => {
+                const result = await api.bridge.createSubmissionDraft(
+                  data.setId, currentRevision?.revision_id ?? "", recipient.trim(),
+                  draftSubject.trim(), draftBody.trim());
+                setDraftNotice(result.message || `Draft ${result.gmail_draft_id || "prepared"}`);
+              })}
+            >
+              {busy === "draft" ? "Creating Gmail draft…" : "Create Gmail draft"}
+            </Button>
+            {draftNotice && (
+              <span className="font-cb-sans text-[10px] text-cb-ok-dark">{draftNotice}</span>
+            )}
+          </div>
+          {(state?.submission_drafts?.length ?? 0) > 0 && (
+            <p className="mt-1 font-cb-mono text-[9.5px] text-cb-muted">
+              Latest draft: {state?.submission_drafts[0]?.status} · revision {state?.submission_drafts[0]?.price_revision_id}
+              {state?.submission_drafts[0]?.gmail_draft_id
+                ? ` · Gmail ${state.submission_drafts[0].gmail_draft_id}` : ""}
+            </p>
+          )}
+
+          <div className="my-3 border-t border-cb-divider" />
           <input
             value={proof}
             onChange={(e) => setProof(e.target.value)}
@@ -673,7 +937,7 @@ function SubmitPanel({
           <div className="mt-2 flex items-center gap-2">
             <Button
               variant="dark"
-              disabled={busy !== ""}
+              disabled={busy !== "" || !state?.approval_current}
               onClick={() => void run("submit", () => api.bridge.submit(data.setId, proof.trim()))}
             >
               {busy === "submit" ? "Submitting…" : "Record submission"}

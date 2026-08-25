@@ -37,16 +37,26 @@ export interface AttachmentOverride {
 // credential, API error). The enquiry itself stays safe in the outbox.
 export interface DraftFailure {
   firm_id: string;
+  trade: string;
   reason: string;
 }
 // The resolved "To:" per firm (address-book override or the register enquiry_email) — so the gate
 // can show each recipient. Empty when neither source has an address (that firm is in `failed`).
 export interface DraftRecipient {
   firm_id: string;
+  trade: string;
   to: string;
+}
+export interface DraftTarget {
+  firm_id: string;
+  trade: string;
+  draft_id: string;
+  ref: string;
+  existing: boolean;
 }
 export interface DispatchDraftsResponse {
   drafted: string[]; // firm ids that now have a Gmail draft
+  drafted_pairs: DraftTarget[];
   failed: DraftFailure[];
   recipients: DraftRecipient[];
   outbox_written: boolean;
@@ -186,6 +196,7 @@ export interface TenderReplies {
   comparison_available: boolean;
   // routed-unit package_key -> that unit's SoR item count (the coverage denominator, Layer 1).
   unit_totals: Record<string, number>;
+  comparison_fingerprints: Record<string, string>;
 }
 
 // --- Benchmark estimator (Phase B1) ---------------------------------------
@@ -569,9 +580,9 @@ export interface AwaitingPackage {
 
 export interface BidLineItem {
   item_ref: string;
-  description: string;
-  unit: string;
-  qty: number;
+  description: string | null;
+  unit: string | null;
+  qty: number | null;
   rate: number | null;
   amount: number | null;
 }
@@ -597,6 +608,19 @@ export interface LevelledBid {
   trade: string;
   normalized_total: number;
   corrected_total: number;
+  evaluated_total: number;
+  item_rates: {
+    item_ref: string;
+    canonical_ref: string;
+    description: string | null;
+    unit: string | null;
+    rate: number | null;
+    amount: number | null;
+    tender_qty: number | null;
+    returned_qty: number | null;
+    evaluated_amount: number | null;
+    quantity_variance: number | null;
+  }[];
   arithmetic_findings: ArithmeticFinding[];
   exclusions: string[];
   scope_gaps: string[];
@@ -625,6 +649,8 @@ export interface RankedFirm {
   firm_id: string;
   firm_name: string;
   corrected_total: number;
+  evaluated_total?: number | null;
+  normalized_total?: number | null;
   risk_flags: RiskFlag[];
   recommended_against: boolean;
   reason: string;
@@ -635,6 +661,8 @@ export interface RankedFirm {
 export interface BidDistributionPoint {
   firm_name: string;
   corrected_total: number;
+  evaluated_total?: number | null;
+  normalized_total?: number | null;
 }
 
 export interface HistoricalBand {

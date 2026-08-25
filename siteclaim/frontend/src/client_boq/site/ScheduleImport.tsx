@@ -146,11 +146,11 @@ export function ScheduleImport({
     }
   }, [setId, text, sheet, onError]);
 
-  const save = useCallback(async () => {
+  const save = useCallback(async (confirm: boolean) => {
     if (!read) return;
     setBusy(true);
     try {
-      await api.saveStationSchedule(setId, read.schedule, sheet);
+      await api.saveStationSchedule(setId, read.schedule, sheet, confirm);
       onSaved();
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -318,14 +318,30 @@ export function ScheduleImport({
             Read it
           </Button>
           {read && (
-            <Button
-              variant="brass"
-              onClick={save}
-              disabled={busy}
-              disabledReason={stations.length ? undefined : "Nothing was read, so there is nothing to save."}
-            >
-              {hasSchedule ? "Replace the take-off" : "Save as the take-off"}
-            </Button>
+            <>
+              <Button
+                variant="outline"
+                onClick={() => void save(false)}
+                disabled={busy}
+                disabledReason={stations.length ? undefined : "Nothing was read, so there is nothing to save."}
+              >
+                Save draft
+              </Button>
+              <Button
+                variant="brass"
+                onClick={() => void save(true)}
+                disabled={busy}
+                disabledReason={
+                  !stations.length
+                    ? "Nothing was read, so there is nothing to confirm."
+                    : !read.usable
+                      ? "Settle every unread, empty, duplicate, or inconsistent row before confirming."
+                      : undefined
+                }
+              >
+                {hasSchedule ? "Replace & confirm take-off" : "Save & confirm take-off"}
+              </Button>
+            </>
           )}
         </div>
 

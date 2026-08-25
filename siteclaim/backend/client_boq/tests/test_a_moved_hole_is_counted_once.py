@@ -22,7 +22,17 @@ def client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setenv("SITESOURCE_WORKDIR", str(tmp_path / "ws"))
     from api import app
 
-    return TestClient(app)
+    test_client = TestClient(app)
+    saved = test_client.post(f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"}, json={
+        "set_id": SET,
+        "confirm": True,
+        "schedule": {"set_id": SET, "stations": [
+            {"station": name, "soil_m": 10.0, "length_m": 10.0}
+            for name in ("S1", "S2", "S3", "S4")
+        ]},
+    })
+    assert saved.status_code == 200, saved.text
+    return test_client
 
 
 def _save_group(client, group_id: str, label: str, stations: list[str]):

@@ -36,8 +36,13 @@ from client_boq.boq import ask as boq_ask
 
 #: Every family `assemble` knows. A subagent read that wants only the legals asks for a slice by
 #: name; an unknown name is a KeyError at the call site, not a silently empty ground.
-FAMILIES = ("meta", "gates", "register", "summary", "parts", "scope", "site", "photos",
-            "conditions", "log", "costing", "bill", "sweep", "rfis")
+FAMILIES = (
+    "meta", "gates", "register", "summary", "parts", "scope", "site", "photos",
+    "conditions", "log", "costing", "bill", "sweep", "rfis",
+    # Whole-workflow families. These are added only after tender-local content exists, so a global
+    # company profile does not make an empty tender look as though it has been read.
+    "criteria", "company", "bid", "routes", "sourcing", "awards", "combined", "submission",
+)
 
 
 def assemble(conn, set_id: str, *, costing: Optional[dict] = None,
@@ -85,6 +90,22 @@ def assemble(conn, set_id: str, *, costing: Optional[dict] = None,
     # on nothing but "nothing is approved and there is no bill" is the no-ground refusal wearing
     # sources. They are added only once some real content exists for them to qualify.
     if ground.sources:
+        if "criteria" in wanted:
+            _criteria(conn, ground)
+        if "company" in wanted:
+            _company(conn, ground)
+        if "bid" in wanted:
+            _bid(set_id, ground)
+        if "routes" in wanted:
+            _routes(set_id, ground)
+        if "sourcing" in wanted:
+            _sourcing(set_id, ground)
+        if "awards" in wanted:
+            _awards(set_id, ground)
+        if "combined" in wanted:
+            _combined(set_id, ground)
+        if "submission" in wanted:
+            _submission(set_id, ground)
         if "gates" in wanted:
             _gates(conn, set_id, ground)
         if "bill" in wanted and "bill" not in ground.sources:
@@ -116,6 +137,10 @@ def _register(conn, set_id: str, ground: "boq_ask.Ground") -> None:
         # including it would make a line with no substance look like ground worth citing.
         body = said or f"register line {item.item} carries no text."
         ground.sources[label] = f"{body[:1200]} Status: {item.status}."
+    if len(register.items) > 60:
+        ground.sources["omitted:register"] = (
+            f"{len(register.items) - 60} additional register line(s) were omitted from this "
+            "ground window. Treat any claim of complete register coverage as unassessable.")
 
 
 def _costing_figures(costing: dict, ground: "boq_ask.Ground") -> None:
@@ -227,7 +252,8 @@ def _summary(conn, set_id: str, ground: "boq_ask.Ground") -> None:
 
 
 def _parts(conn, set_id: str, ground: "boq_ask.Ground") -> None:
-    for spec, _path, context in store.load_parts(conn, set_id)[:40]:
+    parts = store.load_parts(conn, set_id)
+    for spec, _path, context in parts[:40]:
         if not context.readable:
             # An unread part in the ground reads as unread — a briefing that leans on it would
             # be leaning on pages nobody has seen, and saying so is the defence.
@@ -236,11 +262,24 @@ def _parts(conn, set_id: str, ground: "boq_ask.Ground") -> None:
                 f"carry no usable text and have not been read. Nothing can be claimed from them.")
             continue
         body = context.summary or "(no summary was written for this part)"
+        extras = []
+        for label, values in (
+            ("Obligations", getattr(context, "obligations", [])),
+            ("Key points", getattr(context, "key_points", [])),
+            ("Strategy flags", getattr(context, "strategy_flags", [])),
+        ):
+            if values:
+                extras.append(f"{label}: {'; '.join(str(v) for v in values[:5])}")
         ground.sources[f"part:{spec.part_id}"] = (
             f"{spec.title or spec.part_id} ({spec.category}, pages {spec.start}–{spec.end}): "
             f"{body[:400]}"
             + (f" Flags: {'; '.join(context.commercial_flags[:4])}"
-               if context.commercial_flags else ""))
+               if context.commercial_flags else "")
+            + (" " + " ".join(extras) if extras else ""))
+    if len(parts) > 40:
+        ground.sources["omitted:parts"] = (
+            f"{len(parts) - 40} additional tender part(s) were omitted from this ground window. "
+            "The pack is larger than the focused read.")
 
 
 def _scope(conn, set_id: str, ground: "boq_ask.Ground") -> None:
@@ -258,6 +297,9 @@ def _scope(conn, set_id: str, ground: "boq_ask.Ground") -> None:
             f"[{item.section}] {item.title[:80]}: {item.text[:300]} "
             f"(badge {item.badge}"
             + (", UNACCEPTED FALLBACK" if item.is_fallback and not item.accepted else "") + ")")
+    if len(items) > 30:
+        ground.sources["omitted:scope"] = (
+            f"{len(items) - 30} additional scope line(s) were omitted from this ground window.")
 
 
 def _bill(conn, set_id: str, ground: "boq_ask.Ground") -> None:
@@ -303,3 +345,167 @@ def _rfis(conn, set_id: str, ground: "boq_ask.Ground") -> None:
         answered = f"ANSWERED ({rfi.answered_by}): {rfi.answer[:200]}" if rfi.answer else (
             f"status {rfi.status} — no answer yet")
         ground.sources[f"rfi:{rfi.rfi_id}"] = f"{rfi.question[:300]} [{answered}]"
+
+
+# ---------------------------------------------------------------------------
+# Whole-workflow families — approved company knowledge through final submission
+# ---------------------------------------------------------------------------
+def _criteria(conn, ground: "boq_ask.Ground") -> None:
+    from client_boq import criteria_loader
+
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_boq_criteria'"
+    ).fetchone()
+    rows = []
+    if exists:
+        rows = conn.execute(
+            "SELECT id, clause_area, acceptable_position, red_flag, enabled, updated_by, "
+            "updated_at FROM client_boq_criteria ORDER BY sort_order, id"
+        ).fetchall()
+    if rows:
+        for row in rows[:80]:
+            if not row["enabled"]:
+                continue
+            ground.sources[f"criterion:{row['id']}"] = (
+                f"{row['clause_area']}: acceptable position — {row['acceptable_position']}. "
+                f"Red flag — {row['red_flag']}."
+                + (f" Last changed by {row['updated_by']} at {row['updated_at']}."
+                   if row["updated_at"] else ""))
+        if len(rows) > 80:
+            ground.sources["omitted:criteria"] = (
+                f"{len(rows) - 80} additional criteria row(s) were omitted from this ground window.")
+        return
+    # Pure file fallback — unlike criteria_store.load this does not seed/write on a read.
+    library = criteria_loader.load_criteria()
+    for criterion in [*library.criteria, *library.placeholders][:80]:
+        ground.sources[f"criterion:{criterion.id}"] = (
+            f"{criterion.clause_area}: acceptable position — {criterion.acceptable_position or 'not set'}. "
+            f"Red flag — {criterion.red_flag or 'not set'}.")
+
+
+def _company(conn, ground: "boq_ask.Ground") -> None:
+    from client_boq.company_profile import load_profile_on
+
+    profile = load_profile_on(conn)
+    if profile.problems:
+        ground.sources["company:profile-problem"] = " ".join(profile.problems)[:800]
+    if profile.overview:
+        ground.sources["company:overview"] = profile.overview[:1000]
+    for cap in profile.capabilities[:50]:
+        if not cap.enabled:
+            continue
+        evidence = cap.evidence
+        if cap.source_quote:
+            evidence += f" Website quote: {cap.source_quote} ({cap.source_url})."
+        ground.sources[f"company:capability:{cap.trade}"] = (
+            f"{cap.label or cap.trade}: approved delivery preference {cap.delivery_preference}. "
+            f"{evidence} {cap.capacity_notes}".strip())[:1200]
+    if len(profile.capabilities) > 50:
+        ground.sources["omitted:company-capabilities"] = (
+            f"{len(profile.capabilities) - 50} additional capability row(s) were omitted.")
+
+
+def _bid(set_id: str, ground: "boq_ask.Ground") -> None:
+    try:
+        from bridge import bid
+
+        brief = bid.bid_brief(set_id)
+        decision = brief.get("decision")
+        rec = brief.get("recommendation") or {}
+        ground.sources["bid:position"] = (
+            f"Machine recommendation: {rec.get('verdict') or 'unknown'} — "
+            f"{'; '.join(rec.get('reasons') or [])}. Human decision: "
+            f"{(decision or {}).get('verdict') or 'not yet decided'}"
+            + (f" — {(decision or {}).get('rationale')}" if (decision or {}).get("rationale") else ""))
+    except Exception as exc:  # a failed bridge read is itself material workflow state
+        ground.sources["bid:read-failed"] = f"the bid/no-bid state could not be read: {exc}"
+
+
+def _routes(set_id: str, ground: "boq_ask.Ground") -> None:
+    try:
+        from bridge import decisions
+
+        proposal = decisions.stored_proposal(set_id)
+        decided = decisions.stored_decisions(set_id)
+        by_key = {d["package_key"]: d["chosen_route"] for d in decided.get("decisions", [])}
+        for package in proposal.get("packages", [])[:60]:
+            key = package.get("package_key", "")
+            ground.sources[f"route:{key}"] = (
+                f"AI recommendation {package.get('recommended_route') or 'none'} — "
+                f"{package.get('rationale') or 'no rationale'}; human route "
+                f"{by_key.get(key, 'not yet decided')}"
+                + ("; proposal is STALE" if package.get("stale") else ""))
+        if len(proposal.get("packages", [])) > 60:
+            ground.sources["omitted:routes"] = (
+                f"{len(proposal['packages']) - 60} additional routed package(s) were omitted.")
+    except Exception as exc:
+        ground.sources["route:read-failed"] = f"the routing state could not be read: {exc}"
+
+
+def _sourcing(set_id: str, ground: "boq_ask.Ground") -> None:
+    try:
+        from bridge import approvals, shortlist_store
+        from pipeline import reply_loop
+        from pipeline.workspace import Workspace
+
+        shortlist, created_at = shortlist_store.load_shortlist(set_id)
+        selected = approvals.load_approvals(set_id)
+        records = reply_loop.tender_reply_records(Workspace(), set_id)
+        active = [r for r in records if r.get("status") == "active"]
+        ground.sources["sourcing:state"] = (
+            f"Shortlist {'exists' if shortlist else 'has not been run'}"
+            + (f" (created {created_at})" if created_at else "")
+            + f"; {sum(len(v) for v in selected.values())} firm selection(s); "
+            f"{len(active)} active priced return(s), {len(records) - len(active)} historical return(s).")
+        for record in active[:30]:
+            reply = record.get("reply") or {}
+            ground.sources[f"return:{reply.get('trade')}:{reply.get('firm_id')}"] = (
+                f"active return with {len(reply.get('line_items') or [])} line(s), "
+                f"{len(reply.get('exclusions') or [])} stated exclusion(s), claimed total "
+                f"{reply.get('claimed_total') if reply.get('claimed_total') is not None else 'not stated'}")
+        if len(active) > 30:
+            ground.sources["omitted:returns"] = f"{len(active) - 30} additional active return(s) were omitted."
+    except Exception as exc:
+        ground.sources["sourcing:read-failed"] = f"the sourcing state could not be read: {exc}"
+
+
+def _awards(set_id: str, ground: "boq_ask.Ground") -> None:
+    try:
+        from bridge import award
+
+        for row in award.load_awards(set_id)[:60]:
+            ground.sources[f"award:{row['package_key']}"] = (
+                f"awarded by a person to {row['firm_name'] or row['firm_id']} at "
+                f"{row['total'] if row['total'] is not None else 'no recorded total'}, "
+                f"decided {row['decided_at']} by {row['decided_by']}.")
+    except Exception as exc:
+        ground.sources["award:read-failed"] = f"the award state could not be read: {exc}"
+
+
+def _combined(set_id: str, ground: "boq_ask.Ground") -> None:
+    try:
+        from bridge import combine
+
+        result = combine.combined_pricing(set_id)
+        ground.sources["combined:price"] = (
+            f"Draft combined price {result.combined_total if result.combined_total is not None else 'unknown'}; "
+            f"self-perform {result.self_perform_total}, sublet {result.sublet_total}; "
+            f"{len(result.gaps)} gap(s), {len(result.double_counts)} double-count warning(s).")
+        for index, problem in enumerate([*result.gaps, *result.double_counts][:20], 1):
+            ground.sources[f"combined:problem:{index}"] = problem[:900]
+    except Exception as exc:
+        ground.sources["combined:read-failed"] = f"the combined price could not be read: {exc}"
+
+
+def _submission(set_id: str, ground: "boq_ask.Ground") -> None:
+    try:
+        from bridge import submission
+
+        approval = submission.load_final_approval(set_id)
+        submitted = submission.load_submission(set_id)
+        ground.sources["submission:state"] = (
+            f"Final approval: {(approval or {}).get('verdict') or 'not yet decided'}; "
+            f"submission: {'recorded at ' + submitted['submitted_at'] if submitted else 'not recorded'}."
+            + (f" Frozen submitted price {submitted.get('price_snapshot')}." if submitted else ""))
+    except Exception as exc:
+        ground.sources["submission:read-failed"] = f"the final approval/submission state could not be read: {exc}"

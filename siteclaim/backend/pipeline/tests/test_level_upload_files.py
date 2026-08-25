@@ -126,6 +126,30 @@ def test_two_firms_level_against_each_other_in_one_comparison(live):
     assert sorted({b["firm_id"] for b in body["levelled"]}) == ["F1", "F2"]
 
 
+def test_the_current_levelled_comparison_is_reload_safe(live):
+    _upload("F1", [("G1", 10.0)])
+    _upload("F2", [("G1", 12.0)])
+
+    body = client.get(f"/tender/{TENDER}/replies").json()
+
+    assert sorted({bid["firm_id"] for bid in body["levelled"]}) == ["F1", "F2"]
+
+
+def test_withdraw_returns_and_persists_the_recomputed_comparison(live):
+    _upload("F1", [("G1", 10.0)])
+    _upload("F2", [("G1", 12.0)])
+
+    withdrawn = client.post(
+        f"/tender/{TENDER}/replies/withdraw",
+        json={"firm_id": "F1", "package_key": "ground_investigation"},
+    )
+    assert withdrawn.status_code == 200
+    assert {bid["firm_id"] for bid in withdrawn.json()["levelled"]} == {"F2"}
+
+    reloaded = client.get(f"/tender/{TENDER}/replies").json()
+    assert {bid["firm_id"] for bid in reloaded["levelled"]} == {"F2"}
+
+
 def test_the_tender_comparison_workbook_is_regenerated(live):
     _upload("F1", [("G1", 10.0)])
     assert reply_loop.comparison_path(live, TENDER).is_file()

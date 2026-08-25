@@ -204,7 +204,14 @@ export interface ScheduleTotals {
 
 export interface StationScheduleResponse {
   set_id: string;
-  meta: { confirmed_by: string; confirmed_at: string | null; source_sheet: string };
+  meta: {
+    confirmed_by: string;
+    confirmed_at: string | null;
+    source_sheet: string;
+    schedule_fingerprint?: string;
+    schedule_revision?: number;
+    stale_dependencies?: Record<string, number>;
+  };
   stations: Station[];
   trial_pits: TrialPit[];
   classes: Record<string, StationClass>;
@@ -349,6 +356,8 @@ export interface DerivedResponse {
 }
 
 export interface HoleGroup {
+  /** Stable server identity. The label is display text and must never be used as a write key. */
+  group_id: string;
   label: string;
   stations: string[];
   access_class: string;
@@ -867,6 +876,8 @@ export interface CostingCheck {
 export interface ProgrammeShape {
   rock_fraction: number;
   band: Band | null;
+  band_work_days: number;
+  work_days_source: "band" | "site_groups";
   work_days: number;
   work_days_p10: number;
   work_days_p90: number;
@@ -877,6 +888,10 @@ export interface ProgrammeShape {
   calendar_days: number;
   rigs_exact: number;
   rigs_required: number;
+  selected_rigs: number;
+  selected_mobilisations: number;
+  selected_duration_work_days: number;
+  selected_duration_calendar_days: number;
   standing_hours: number;
   core_boxes: number;
   mazier_samples: number;
@@ -885,12 +900,18 @@ export interface ProgrammeShape {
 }
 
 export interface PricedRow {
+  row_key: string;
   full_ref: string;
   description: string;
   qty: number | null;
   unit: string;
   lump: boolean;
   cost_basis: number | null;
+  direct_cost: number | null;
+  base_cost_basis: number | null;
+  base_direct_cost: number | null;
+  sweep_spread_cost: number;
+  sweep_loading_cost: number;
   rate_raw: number | null;
   rate_rounded: number | null;
   /** The estimator's. The rounded figure beside it is only a proposal. */
@@ -950,6 +971,11 @@ export interface ConditionRow {
   decided_by: string;
   decided_at: string | null;
   applied_value: number | null;
+  applied_path: string;
+  before_value: number | null;
+  applied_model_hash: string;
+  reverted_at: string | null;
+  revert_note: string;
   /** Which site-log discussion this condition was born of. 0 = none — typed straight onto the
    *  register, or written before the log existed. The backward half of "why do we believe
    *  this?"; the forward half is the log entry's `became_condition`. */
@@ -1090,6 +1116,11 @@ export interface BidDecision {
   factors: Record<string, string>;
   decided_by: string;
   decided_at: string;
+  /** Exact approved tender/review basis captured with the decision. */
+  basis_hash: string;
+  current_basis_hash: string;
+  current: boolean;
+  stale_reason: string;
 }
 
 export interface BidBrief {
@@ -1131,6 +1162,13 @@ export interface CostingResponse extends ModelDeclarations {
   mapping_problems: string[];
   programme: ProgrammeShape;
   checks: CostingCheck[];
+  optimiser: RigCurve;
+  programme_choice: ProgrammeChoiceState;
+  programme_sources: Partial<Record<"band" | "site_groups", {
+    programme: ProgrammeShape;
+    optimiser: RigCurve;
+    available_for_confirmation: boolean;
+  }>>;
   spread: {
     cost_per_rig_day: number;
     /** ONE site team, per day. The site team manages a site — its count never moves with rigs. */
@@ -1165,6 +1203,13 @@ export interface CostingResponse extends ModelDeclarations {
     /** How much of `total` nobody chose. The difference is what has actually been priced. */
     placeholder_total: number;
     problems: string[];
+    sweep_spread_requested: number;
+    sweep_spread_applied: number;
+    sweep_loading_requested: number;
+    sweep_loading_applied: number;
+    sweep_residue_row_key: string;
+    sweep_problems: string[];
+    sweep_clean: boolean;
   };
   register: { rows: AssumptionRow[]; gate: string; summary: string; outstanding: number };
   /** Which bill items carry the Class A / Class B rig moves (e.g. {"A": "2.2a", "B": "2.2b"}) —
@@ -1175,6 +1220,20 @@ export interface CostingResponse extends ModelDeclarations {
   /** The platform builds typed on effective-Class-B Site groups. Lands inside the Class B move
    *  rate the moment the split is on (SMM S02 ¶2.08(h)); flagged on checks until then. */
   platform_cost_b: number;
+  air_lift_total: number;
+  site_readiness: {
+    ready: boolean;
+    confirmed: boolean;
+    usable: boolean;
+    schedule_revision: number;
+    schedule_fingerprint: string;
+    site_basis_fingerprint: string;
+    confirmed_by?: string;
+    blockers: string[];
+    warnings: string[];
+    stale_dependencies: Record<string, number>;
+    production?: { groups: number; stations: number; work_days: number; rig_days: number };
+  };
 }
 
 /** The arithmetic under the Groups screen. Days and the blend, never a rate. */
@@ -1277,6 +1336,13 @@ export interface LLMSettingsResponse {
 export interface GateState {
   set_id: string;
   review_approved: boolean;
+  approval_recorded?: boolean;
+  approved_by?: string;
+  approved_at?: string;
+  approval_note?: string;
+  approved_basis_hash?: string;
+  current_basis_hash?: string;
+  basis_current?: boolean;
   queries_raised?: string[];
   open_queries?: number;
 }
@@ -1544,7 +1610,7 @@ export interface CashflowPoint {
 export interface CashflowSection {
   points: CashflowPoint[];
   negative_periods: string[];
-  working_capital_peak: number;
+  working_capital_peak: number | null;
   findings: string[];
   assumptions: string[];
 }
@@ -1563,6 +1629,7 @@ export interface Register {
   unresolved: { count: number; criteria: UnresolvedCriterion[] };
   aligned: AlignedItem[];
   cashflow: CashflowSection | null;
+  criteria_snapshot: Criterion[];
   items: DepartureItem[];
 }
 
@@ -1670,6 +1737,8 @@ export interface DocumentRow {
   ref: string;
   received_at: string;
   applied: boolean;
+  applied_at?: string | null;
+  applied_by?: string;
 }
 
 export interface RevisionRow {
@@ -1884,6 +1953,11 @@ export interface BridgeFinalApproval {
    * verdict recorded before the column existed, which the screen says out loud.
    */
   conservation: string;
+  price_revision_id: string;
+  price_input_hash: string;
+  offer_hash: string;
+  pricing_ready: boolean | null;
+  pricing_readiness: string[];
 }
 
 export interface BridgeSubmissionRecord {
@@ -1893,12 +1967,110 @@ export interface BridgeSubmissionRecord {
   /** 1 on time, 0 late, null when the deadline is unknown — never an invented pass. */
   on_time: number | null;
   /** The FROZEN letter of offer as it went out — immutable, not the live letter. */
-  letter_snapshot: LetterOfOffer;
+  letter_snapshot: LetterOfOffer | { markdown: string };
   price_snapshot: number | null;
   price_str: string;
   approval_ref: string;
   proof: string;
   submitted_by: string;
+  price_revision_id: string;
+  price_input_hash: string;
+  offer_snapshot: string;
+  channel: string;
+  draft_id: string;
+}
+
+export interface FinalBQRow {
+  row_key: string;
+  row_no: number;
+  bill_no: string;
+  full_ref: string;
+  description: string;
+  qty: number | null;
+  unit: string;
+  lump: boolean;
+  pre_priced: boolean;
+  package_key: string;
+  route: "self_perform" | "sublet" | "";
+  cost_source: string;
+  sell_source: string;
+  firm_id: string;
+  firm_name: string;
+  comparison_fingerprint: string;
+  reply_fingerprint: string;
+  quote_item_ref: string;
+  returned_qty: number | null;
+  cost_rate: number | null;
+  cost_amount: number | null;
+  subcontract_base_cost: number | null;
+  sweep_spread_cost: number;
+  sweep_loading_cost: number;
+  selling_factor: number | null;
+  rate_raw: number | null;
+  rate_to_submit: number | null;
+  amount: number | null;
+  basis_key: string;
+  lab_key: string;
+  prelim_key: string;
+  working: string;
+  note: string;
+  blockers: string[];
+}
+
+export interface FinalPriceRevision {
+  set_id: string;
+  revision_id: string;
+  revision_no: number;
+  bq_rev: number;
+  source_file: string;
+  project_name: string;
+  input_hash: string;
+  input_hashes: Record<string, string>;
+  created_at: string;
+  created_by: string;
+  currency: string;
+  tax_basis: string;
+  commercial_policy: Record<string, string | number | null>;
+  site_basis: Record<string, unknown>;
+  rows: FinalBQRow[];
+  self_perform_cost_total: number | null;
+  sublet_cost_total: number | null;
+  known_cost_total: number;
+  self_perform_sell_total: number | null;
+  sublet_sell_total: number | null;
+  client_fixed_total: number | null;
+  tender_total: number;
+  gross_profit: number | null;
+  gross_margin_pct: number | null;
+  unknown_cost_rows: string[];
+  blockers: string[];
+  warnings: string[];
+  ready_for_approval: boolean;
+}
+
+export interface FinalPricingState {
+  set_id: string;
+  live: FinalPriceRevision;
+  latest: FinalPriceRevision | null;
+  revision_count: number;
+  stale: boolean;
+  waiting_on: string[];
+}
+
+export interface SubmissionDraftRecord {
+  set_id?: string;
+  price_revision_id: string;
+  idempotency_key: string;
+  recipient?: string;
+  to?: string;
+  original_to?: string;
+  subject: string;
+  status: string;
+  gmail_draft_id: string;
+  gmail_message_id: string;
+  test_recipient_active?: boolean;
+  submitted?: boolean;
+  message?: string;
 }
 
 /** GET /bridge/{set_id}/submission — approval + submission + deadline + whether a letter exists. */
@@ -1924,6 +2096,10 @@ export interface BridgeSubmissionState {
    * as "it is fine".
    */
   conservation_clean: boolean | null;
+  final_pricing: FinalPricingState | null;
+  final_pricing_error: string;
+  approval_current: boolean;
+  submission_drafts: SubmissionDraftRecord[];
 }
 
 // The persisted sublet award (node 43): which firm won a package, at what levelled total. A
@@ -1934,6 +2110,17 @@ export interface BridgeAward {
   firm_id: string;
   firm_name: string;
   total: number | null;
+  evaluated_total: number | null;
+  normalized_total: number | null;
+  comparison_fingerprint: string;
+  reply_fingerprint: string;
+  item_rates: LevelledItemRate[];
+  scope_gaps: string[];
+  exclusions: string[];
+  award_revision_id: string;
+  quote_status: string;
+  current: boolean;
+  stale_reason: string;
   decided_by: string;
   decided_at: string;
 }
@@ -2310,16 +2497,27 @@ export interface AttachmentOverride {
 
 export interface DraftFailure {
   firm_id: string;
+  trade: string;
   reason: string;
 }
 
 export interface DraftRecipient {
   firm_id: string;
+  trade: string;
   to: string;
+}
+
+export interface DraftTarget {
+  firm_id: string;
+  trade: string;
+  draft_id: string;
+  ref: string;
+  existing: boolean;
 }
 
 export interface DispatchDraftsResponse {
   drafted: string[];
+  drafted_pairs: DraftTarget[];
   failed: DraftFailure[];
   recipients: DraftRecipient[];
   outbox_written: boolean;
@@ -2367,9 +2565,9 @@ export interface ArithmeticFinding {
 
 export interface BidLineItem {
   item_ref: string;
-  description: string;
-  unit: string;
-  qty: number;
+  description: string | null;
+  unit: string | null;
+  qty: number | null;
   rate: number | null;
   amount: number | null;
 }
@@ -2382,17 +2580,34 @@ export interface BidReply {
   claimed_total: number | null;
 }
 
-/** One firm's bid after Layer 1 has recomputed it. `corrected_total` is OURS — the arithmetic we
- *  redid — and `normalized_total` is what they claimed. The difference is the finding. */
+/** One firm's deterministic bid comparison. `corrected_total` recomputes the bidder's returned
+ *  quantities, `evaluated_total` uses the tender quantities, and `normalized_total` adds
+ *  peer-valued scope gaps for like-for-like ranking only. The bidder's claimed total stays on the
+ *  source reply; a normalized total must never become final tender money. */
 export interface LevelledBid {
   firm_id: string;
   firm_name: string;
   trade: string;
   normalized_total: number;
   corrected_total: number;
+  evaluated_total: number;
+  item_rates: LevelledItemRate[];
   arithmetic_findings: ArithmeticFinding[];
   exclusions: string[];
   scope_gaps: string[];
+}
+
+export interface LevelledItemRate {
+  item_ref: string;
+  canonical_ref: string;
+  description: string | null;
+  unit: string | null;
+  rate: number | null;
+  amount: number | null;
+  tender_qty: number | null;
+  returned_qty: number | null;
+  evaluated_amount: number | null;
+  quantity_variance: number | null;
 }
 
 export type ReplyStatus = "active" | "superseded" | "withdrawn" | "migrated";
@@ -2424,11 +2639,23 @@ export interface TenderReplies {
    *  `dispatch.bundles` is React state: close the tab and six landed replies rendered as "No
    *  dispatched packages yet", because no dispatch had happened in THAT session. A reply that
    *  exists must be visible regardless of what this browser did. */
-  dispatched: { firm_id: string; trade: string; ref: string; firm_name: string; received: boolean }[];
+  dispatched: {
+    firm_id: string;
+    trade: string;
+    ref: string;
+    firm_name: string;
+    received: boolean;
+    state?: "drafted_gmail" | "sent" | "recorded";
+  }[];
   outstanding: { firm_id: string; trade: string }[];
   comparison_available: boolean;
+  /** The current deterministic comparison rebuilt from every active reply on this tender.
+   *  This is the reload-safe source for LIVE levelling; the browser's `replies` array is only an
+   *  editable demo matrix and is intentionally not treated as the server's reply registry. */
+  levelled: LevelledBid[];
   /** routed-unit package_key -> that unit's bill-line count (the coverage denominator, Layer 1). */
   unit_totals: Record<string, number>;
+  comparison_fingerprints: Record<string, string>;
 }
 
 export interface AwaitingFirm {
@@ -2461,7 +2688,12 @@ export interface MisdirectedHint {
 
 export interface BidDistributionPoint {
   firm_name: string;
+  /** Returned-quantity arithmetic, retained for audit. */
   corrected_total: number;
+  /** Common-scope comparison total; the Stage 05 API keeps this compatibility field name. */
+  evaluated_total?: number | null;
+  /** Explicit common-scope comparison on current payloads. */
+  normalized_total?: number | null;
 }
 
 export interface HistoricalBand {
@@ -2474,6 +2706,9 @@ export interface RankedFirm {
   firm_id: string;
   firm_name: string;
   corrected_total: number;
+  /** Common-scope comparison total; use this for ranking/display when present. */
+  evaluated_total?: number | null;
+  normalized_total?: number | null;
   risk_flags: RiskFlag[];
   recommended_against: boolean;
   reason: string;
@@ -2777,6 +3012,106 @@ export interface CompanySettings {
   company_address: string;
   contact_name: string;
   contact_number: string;
+}
+
+export type DeliveryPreference = "self_perform" | "sublet" | "either" | "not_offered";
+
+export interface CompanyCapabilityProfile {
+  trade: string;
+  label: string;
+  delivery_preference: DeliveryPreference;
+  evidence: string;
+  equipment: string[];
+  capacity_notes: string;
+  enabled: boolean;
+  source_url: string;
+  source_quote: string;
+  source_snapshot_hash: string;
+  source_fetched_at: string;
+}
+
+/** Human-approved company knowledge used by routing. Website analysis only drafts this shape. */
+export interface CompanyProfile {
+  website_url: string;
+  overview: string;
+  service_regions: string[];
+  plant_equipment: string[];
+  certifications: string[];
+  exclusions: string[];
+  capabilities: CompanyCapabilityProfile[];
+  sublet_overhead_pct: number | null;
+  sublet_risk_pct: number | null;
+  sublet_margin_pct: number | null;
+  currency: string;
+  tax_basis: string;
+  sublet_mobilisation_basis: string;
+  sublet_preliminaries_basis: string;
+  problems: string[];
+}
+
+export interface RigOption {
+  n: number;
+  mobilisations: number;
+  duration_work_days: number;
+  duration_calendar_days: number;
+  gfts: number;
+  site_teams: number;
+  rig_cost: number;
+  gft_cost: number;
+  site_team_cost: number;
+  mob_cost: number;
+  prelim_cost: number;
+  total_cost: number;
+  feasible: boolean;
+  proposed: boolean;
+  note: string;
+}
+
+export interface RigCurve {
+  options: RigOption[];
+  proposal_n: number | null;
+  floor_n: number;
+  gft_ratio: number;
+  site_teams: number;
+  mob_per_rig: number;
+  prelims_per_day: number;
+  notes: string[];
+}
+
+export interface StoredProgrammeChoice {
+  rigs: number;
+  mobilisations: number;
+  work_days_source: "band" | "site_groups";
+  basis: string;
+  basis_fingerprint: string;
+  site_basis_fingerprint: string;
+  confirmed_by: string;
+  confirmed_at: string;
+}
+
+export interface ProgrammeChoiceState {
+  stored: StoredProgrammeChoice | Record<string, unknown> | null;
+  current: boolean;
+  provisional: boolean;
+  current_fingerprint: string;
+  fingerprints: Record<"band" | "site_groups", string>;
+  effective: {
+    work_days_source: "band" | "site_groups";
+    band_work_days: number;
+    work_days: number;
+    rigs: number;
+    mobilisations: number;
+    duration_work_days: number;
+    duration_calendar_days: number;
+    gfts: number;
+    total_option_cost: number;
+  };
+  blockers: string[];
+}
+
+export interface WebsiteProfileDraft extends CompanyProfile {
+  source_url: string;
+  source_note: string;
 }
 
 

@@ -32,10 +32,14 @@ def _in_house_history(conn: sqlite3.Connection, trade: str) -> int:
 
 def package_signal(conn: sqlite3.Connection, trade: str, scope_summary: str = "") -> dict:
     """The Layer-1 coverage signal for one package's trade."""
+    from client_boq.company_profile import capability_for, load_profile_on
+
     firms = store.firms_for_trade(conn, trade)
     assessable = store.shortlistable_firms_for_trade(conn, trade)
     n = len(firms)
     a = len(assessable)
+    profile = load_profile_on(conn)
+    capability = capability_for(profile, trade)
     return {
         "trade": trade,
         "trade_firm_count": n,
@@ -43,4 +47,11 @@ def package_signal(conn: sqlite3.Connection, trade: str, scope_summary: str = ""
         "thin_pool": n < THIN_POOL_THRESHOLD,
         "in_house_history": _in_house_history(conn, trade),
         "has_sublet_pool": a > 0 or n > 0,
+        # Approved company knowledge, never scraped/live text.  Empty means the company has not
+        # described this trade yet — not that it cannot do it.
+        "company_capability": capability.model_dump() if capability else None,
+        "company_delivery_preference": (
+            capability.delivery_preference if capability else "unknown"
+        ),
+        "company_profile_problems": list(profile.problems),
     }

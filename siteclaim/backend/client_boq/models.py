@@ -593,6 +593,20 @@ class ParsedDocumentSet(NullTolerant):
         """clause_id → clause, for the s08 citation lookup."""
         return {c.clause_id: c for c in self.clauses if c.clause_id}
 
+    def clause_multimap(self) -> dict[str, list[ClauseItem]]:
+        """clause_id → every occurrence, preserving document order.
+
+        Government tender packs routinely reuse ``1.1`` in the Conditions, Specification and
+        Preambles. A plain dict silently kept the last one and let a citation verify against the
+        wrong document. Citation verification uses this lossless view; ``clause_index`` remains for
+        legacy callers whose data has unique ids.
+        """
+        out: dict[str, list[ClauseItem]] = {}
+        for clause in self.clauses:
+            if clause.clause_id:
+                out.setdefault(clause.clause_id, []).append(clause)
+        return out
+
 
 class ContextSummary(NullTolerant):
     """REVIEW s02 — the structured commercial-risk summary from the review doc (AI draft, human-
@@ -644,6 +658,10 @@ class DepartureItem(BaseModel):
 
     item: int = 0
     clause: str = ""                  # cited clause_id ("" for an unresolved criterion / an input gap)
+    # Disambiguates repeated clause numbers across documents. Empty on legacy/model findings; s08
+    # may still resolve a unique occurrence from the exact quotation, otherwise it fails visibly.
+    part_id: str = ""
+    source_doc: str = ""
     criterion_id: str = ""            # matched criterion ("" for an uncovered clause / s04-s06 finding)
     category: str = ""
     clause_area: str = ""
@@ -703,7 +721,9 @@ class CashflowSection(BaseModel):
 
     points: list[CashflowPoint] = Field(default_factory=list)
     negative_periods: list[str] = Field(default_factory=list)
-    working_capital_peak: float = 0.0   # most-negative cumulative (the funding requirement)
+    # None means the required contract value/programme/payment inputs were not available. Zero is
+    # reserved for a real calculation whose curve never went negative.
+    working_capital_peak: Optional[float] = None
     findings: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
 
@@ -727,6 +747,9 @@ class DepartureRegister(BaseModel):
     items: list[DepartureItem] = Field(default_factory=list)
     aligned: list[AlignedItem] = Field(default_factory=list)
     cashflow: Optional[CashflowSection] = None
+    # Exact enabled library used by this run. The live Criteria screen may change tomorrow; a past
+    # finding must still explain the acceptable position it was actually matched against.
+    criteria_snapshot: list[Criterion] = Field(default_factory=list)
     approved: bool = False
 
 
@@ -1346,7 +1369,12 @@ _DDL = [
         set_id        TEXT PRIMARY KEY,
         register_json TEXT NOT NULL DEFAULT '{}',
         approved      INTEGER NOT NULL DEFAULT 0,  -- the review->estimate gate (0/1)
-        approved_at   TEXT
+        approved_at   TEXT,
+        approved_by   TEXT NOT NULL DEFAULT '',
+        approval_note TEXT NOT NULL DEFAULT '',
+        -- Hash of the operative documents + accepted addenda + criteria library that were signed.
+        -- The current hash is derived, never copied forward, so a changed basis cannot look signed.
+        approved_basis_hash TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -1420,6 +1448,10 @@ _DDL = [
         seq         INTEGER NOT NULL DEFAULT 0,        -- arrival order; the "tab" ordering
         received_at TEXT NOT NULL DEFAULT (datetime('now')),
         note        TEXT NOT NULL DEFAULT '',
+        -- Receiving a file is not accepting it. These are written only by the change-mapping gate;
+        -- unlike a revision join they can also represent an accepted covering-letter-only addendum.
+        applied_at  TEXT,
+        applied_by  TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (set_id, doc_id)
     )
     """,
@@ -1738,6 +1770,8 @@ _DDL = [
         set_id        TEXT PRIMARY KEY,
         schedule_json TEXT NOT NULL DEFAULT '{}',  -- a serialised StationSchedule
         source_sheet  TEXT NOT NULL DEFAULT '',    -- "60740338/GI/210"
+        schedule_fingerprint TEXT NOT NULL DEFAULT '', -- exact drawing take-off this row represents
+        schedule_revision INTEGER NOT NULL DEFAULT 0,  -- increments only when that basis changes
         confirmed_by  TEXT NOT NULL DEFAULT '',    -- '' = still a machine's reading
         confirmed_at  TEXT,
         updated_by    TEXT NOT NULL DEFAULT '',
@@ -1788,6 +1822,7 @@ _DDL = [
         note         TEXT NOT NULL DEFAULT '',    -- why: "scaled off GI/201", "surveyed on the walk"
         moved_by     TEXT NOT NULL DEFAULT '',
         moved_at     TEXT,
+        schedule_fingerprint TEXT NOT NULL DEFAULT '', -- take-off this correction was checked on
         PRIMARY KEY (set_id, station)
     )
     """,
@@ -1809,6 +1844,7 @@ _DDL = [
         group_id     TEXT NOT NULL DEFAULT '',
         decided_by   TEXT NOT NULL DEFAULT '',
         decided_at   TEXT,
+        schedule_fingerprint TEXT NOT NULL DEFAULT '', -- take-off this access call belongs to
         PRIMARY KEY (set_id, station)
     )
     """,
@@ -1828,6 +1864,7 @@ _DDL = [
         basis      TEXT NOT NULL DEFAULT '',
         updated_by TEXT NOT NULL DEFAULT '',
         updated_at TEXT,
+        schedule_fingerprint TEXT NOT NULL DEFAULT '', -- take-off summarised into this group
         PRIMARY KEY (set_id, rev, group_id)
     )
     """,
@@ -2032,6 +2069,11 @@ _DDL = [
         decided_by      TEXT NOT NULL DEFAULT '',
         decided_at      TEXT,
         applied_value   REAL,                        -- what was actually written, if anything
+        applied_path    TEXT NOT NULL DEFAULT '',    -- exact target written at confirmation
+        before_value    REAL,                        -- value to restore on a safe undo
+        applied_model_hash TEXT NOT NULL DEFAULT '', -- model immediately after the write
+        reverted_at     TEXT,
+        revert_note     TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (set_id, condition_id)
     )
     """,
@@ -2145,11 +2187,26 @@ def init_tables(conn: sqlite3.Connection) -> None:
 #: Additive only, and every one must carry a DEFAULT: a row written before the column existed has
 #: to read back as something honest rather than as NULL.
 _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("client_boq_review_registers", "approved_by", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_review_registers", "approval_note", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_review_registers", "approved_basis_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_documents", "applied_at", "TEXT"),
+    ("client_boq_documents", "applied_by", "TEXT NOT NULL DEFAULT ''"),
     ("client_boq_coverage_ticks", "basis_key", "TEXT NOT NULL DEFAULT ''"),
     # Which site-log discussion a condition was born of. 0 = none (seq is 1-based), which is the
     # honest default for every condition written before the log existed and every one typed
     # straight onto the register.
     ("client_boq_conditions", "born_of_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("client_boq_conditions", "applied_path", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_conditions", "before_value", "REAL"),
+    ("client_boq_conditions", "applied_model_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_conditions", "reverted_at", "TEXT"),
+    ("client_boq_conditions", "revert_note", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_station_schedules", "schedule_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_station_schedules", "schedule_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("client_boq_station_coords", "schedule_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_station_classes", "schedule_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("client_boq_hole_groups", "schedule_fingerprint", "TEXT NOT NULL DEFAULT ''"),
 )
 
 

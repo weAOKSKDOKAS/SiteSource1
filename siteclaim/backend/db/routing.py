@@ -109,7 +109,34 @@ def read_proposal(conn: sqlite3.Connection, run_ref: str) -> list[dict]:
     if not has_routing_table(conn):
         return []
     rows = conn.execute("SELECT * FROM package_routes WHERE run_ref = ? ORDER BY id", (run_ref,)).fetchall()
-    return [_row_dict(r) for r in rows]
+    proposal = [_row_dict(r) for r in rows]
+    # client_boq historically stored the same Layer-4 answer in a bridge-only table while the
+    # procurement dashboard read only `package_routes`. One tender therefore appeared decided in
+    # Sourcing and wholly undecided in Project. Overlay legacy rows at the one shared read seam;
+    # new bridge confirmations also write package_routes below, so this is a compatibility path,
+    # not a third source of truth.
+    bridge_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_route_decisions'"
+    ).fetchone()
+    if bridge_table:
+        legacy = {
+            row["package_key"]: row
+            for row in conn.execute(
+                "SELECT package_key, chosen_route, decided_by, decided_at "
+                "FROM bridge_route_decisions WHERE set_id = ?", (run_ref,),
+            ).fetchall()
+        }
+        proposal = [
+            {
+                **item,
+                "chosen_route": legacy[item["package_key"]]["chosen_route"],
+                "decided_by": legacy[item["package_key"]]["decided_by"] or "",
+                "decided_at": legacy[item["package_key"]]["decided_at"] or "",
+            }
+            if item["package_key"] in legacy else item
+            for item in proposal
+        ]
+    return proposal
 
 
 def confirm_decisions(conn: sqlite3.Connection, run_ref: str, decisions: dict[str, str], *,

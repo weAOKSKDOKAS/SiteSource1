@@ -96,20 +96,24 @@ def test_keys_match_the_tenders_routed_units_whole_vs_split():
     }
 
 
-def test_a_section_outside_every_routed_unit_becomes_an_extra():
-    # In a SPLIT tender a canonical item whose section is in NO routed unit (a section-less stray)
-    # routes nowhere -> surfaced as an extra, never invented into a unit.
+def test_a_sectionless_canonical_item_routes_to_the_explicit_review_unit():
+    # In a split tender a canonical section-less item must not disappear. `route_units` gives it an
+    # explicit review unit, so a returned price remains comparable without inventing a section.
     scope = ScopePackages(project_name="P", packages=[TradeWorkPackage(
         trade="ground_investigation", scope_summary="GI",
         sor_items=[
             SorItem(item_ref="G4", section="G"), SorItem(item_ref="H12", section="H"),
             SorItem(item_ref="I3", section="I"), SorItem(item_ref="J1", section="J"),
-            SorItem(item_ref="ZZ9", section=""),  # a stray with no section -> no split unit contains it
+            SorItem(item_ref="ZZ9", section=""),
         ],
         sections=[SectionMeta(code=c, item_count=1) for c in ("G", "H", "I", "J")])])
     result = route_reply_lines([_line("H12"), _line("ZZ9")], scope)
-    assert set(result.by_key) == {"ground_investigation:H"}  # H12 routes to its section unit
-    assert [li.item_ref for li in result.extras] == ["ZZ9"]  # the section-less item has no unit
+    assert set(result.by_key) == {
+        "ground_investigation:H",
+        "ground_investigation:__unallocated__",
+    }
+    assert [li.item_ref for li in result.by_key["ground_investigation:__unallocated__"]] == ["ZZ9"]
+    assert result.extras == []
 
 
 def test_token_set_ratio_is_deterministic_and_bounded():

@@ -198,8 +198,9 @@ def test_recording_a_verdict_writes_the_gate_flag_it_is_given(reviewed):
     the real tender; the fix is in `tabs/Register.tsx` and this test is why it stays fixed.
     """
     client, set_id, items = reviewed
+    all_dismissed = {str(item["item"]): "dismissed" for item in items}
     client.post("/client-boq/review/approve",
-                json={"set_id": set_id, "decisions": {}, "approved": True})
+                json={"set_id": set_id, "decisions": all_dismissed, "approved": True})
     assert client.get(f"/client-boq/gate/{set_id}").json()["review_approved"] is True
 
     # Recording another verdict while carrying the gate forward leaves it closed...

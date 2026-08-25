@@ -10,9 +10,9 @@ def test_fallback_covers_every_signal_shape_with_a_valid_route():
     # strong in-house history + broad pool -> self-perform
     r, _ = fallback_route({"thin_pool": False, "in_house_history": 3, "assessable_firm_count": 5, "trade_firm_count": 20})
     assert r == "self_perform"
-    # no pool at all -> self-perform
+    # no company evidence and no pool -> unresolved/human-review route, never invented in-house work
     r, _ = fallback_route({"thin_pool": True, "assessable_firm_count": 0, "trade_firm_count": 0})
-    assert r == "self_perform"
+    assert r == "sublet"
     # plenty of subs -> sublet
     r, _ = fallback_route({"thin_pool": False, "assessable_firm_count": 6, "trade_firm_count": 30, "in_house_history": 0})
     assert r == "sublet"

@@ -77,10 +77,16 @@ def routable(make_set, part_spec):
 # ---------------------------------------------------------------------------
 # The mode switch itself
 # ---------------------------------------------------------------------------
-def test_the_v1_default_is_soft(monkeypatch):
-    """The shipped default. The suite pins `hard` in conftest, so this asserts what a deployment
-    with nothing set actually gets — which is the thing conftest would otherwise hide."""
+def test_the_live_default_is_hard(monkeypatch):
     monkeypatch.delenv("REVIEW_GATE", raising=False)
+    monkeypatch.setenv("DEMO_MODE", "false")
+    assert gates.review_gate_mode() == "hard"
+    assert gates.review_gate_is_soft() is False
+
+
+def test_the_demo_default_is_soft(monkeypatch):
+    monkeypatch.delenv("REVIEW_GATE", raising=False)
+    monkeypatch.setenv("DEMO_MODE", "true")
     assert gates.review_gate_mode() == "soft"
     assert gates.review_gate_is_soft() is True
 
@@ -92,10 +98,15 @@ def test_hard_is_case_and_space_insensitive(monkeypatch, raw):
 
 
 @pytest.mark.parametrize("raw", ["", "  ", "strict", "true", "1", "off", "nonsense"])
-def test_anything_unrecognised_is_soft(monkeypatch, raw):
-    """Unrecognised falls to the V1 DEFAULT, not to the stricter mode. A demo that 409s for a
-    reason nobody typed is the harder failure to diagnose — and the warning fires either way, so
-    the unrecognised case is loud rather than quiet."""
+def test_anything_unrecognised_fails_closed_in_live(monkeypatch, raw):
+    monkeypatch.setenv("DEMO_MODE", "false")
+    monkeypatch.setenv("REVIEW_GATE", raw)
+    assert gates.review_gate_mode() == "hard"
+
+
+@pytest.mark.parametrize("raw", ["", "nonsense"])
+def test_anything_unrecognised_is_soft_in_demo(monkeypatch, raw):
+    monkeypatch.setenv("DEMO_MODE", "true")
     monkeypatch.setenv("REVIEW_GATE", raw)
     assert gates.review_gate_mode() == "soft"
 

@@ -39,6 +39,7 @@ The fifth option, doing nothing, is the one the gate exists to prevent.
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -81,6 +82,8 @@ class UnbilledCost(BaseModel):
 
     def problem(self) -> Optional[str]:
         """Why this one is not settled yet, or None."""
+        if self.amount is not None and (not math.isfinite(self.amount) or self.amount < 0):
+            return f"{self.label}: amount must be a finite non-negative cost."
         if not self.route:
             return f"{self.label}: not routed. {SILENCE_WARNING}"
         if self.route not in ROUTES:
@@ -88,6 +91,8 @@ class UnbilledCost(BaseModel):
                     f"Choose one of {', '.join(ROUTES)}.")
         if self.route == ROUTE_LOAD and not self.target_ref:
             return f"{self.label}: routed to a bill item, but no item named."
+        if self.route in {ROUTE_LOAD, ROUTE_SPREAD} and self.amount is None:
+            return f"{self.label}: routed into pricing but no amount has been entered."
         if self.route == ROUTE_ACCEPT and not self.reason.strip():
             return (f"{self.label}: accepted as a risk with no reason recorded. A risk somebody took "
                     f"deliberately and one nobody noticed look identical six months later.")

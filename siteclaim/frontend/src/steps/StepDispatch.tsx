@@ -131,7 +131,17 @@ const STATUS_LABEL: Record<DispatchStatus, string> = {
   drafted_gmail: "In Gmail drafts",
 };
 
-type Draft = { subject: string; body: string };
+export type Draft = { subject: string; body: string };
+
+// Package keys can themselves contain ':' (for example `ground_investigation:2`), so ':' cannot
+// safely separate a package key from a firm id in the local draft map.
+const DRAFT_KEY_SEPARATOR = "\u0000";
+export const draftKey = (trade: string, firmId: string): string =>
+  `${trade}${DRAFT_KEY_SEPARATOR}${firmId}`;
+export function splitDraftKey(key: string): [string, string] {
+  const at = key.lastIndexOf(DRAFT_KEY_SEPARATOR);
+  return at < 0 ? [key, ""] : [key.slice(0, at), key.slice(at + 1)];
+}
 
 // Live-mode panel: which replies have accumulated for this tender. Manual refresh only —
 // no polling loop. Hidden in demo mode (there is no live reply loop there).
@@ -226,8 +236,11 @@ export function StepDispatch({
   drafts: Record<string, Draft>;
   onToggleApprove: (trade: string, firmId: string) => void;
   onEditDraft: (trade: string, firmId: string, value: Draft) => void;
-  onComposeDrafts: () => Promise<DispatchSet>;
-  onPrepareDrafts?: (overrides: AttachmentOverride[]) => Promise<DispatchDraftsResponse>;  // live: hand bundles to n8n Gmail drafts
+  onComposeDrafts: (reviewed?: Record<string, Draft>) => Promise<DispatchSet>;
+  onPrepareDrafts?: (
+    overrides: AttachmentOverride[],
+    reviewed: Record<string, Draft>,
+  ) => Promise<DispatchDraftsResponse>;  // live: hand bundles to Gmail drafts
   onSend: () => void;
   onBack: () => void;
   onNext: () => void;
@@ -239,7 +252,7 @@ export function StepDispatch({
   );
   const approvedCount = Object.values(approvals).reduce((n, ids) => n + ids.length, 0);
   const editedCount = Object.keys(drafts).filter((key) => {
-    const [trade, fid] = key.split(":");
+    const [trade, fid] = splitDraftKey(key);
     return (approvals[trade] ?? []).includes(fid);
   }).length;
 
@@ -381,13 +394,16 @@ function DispatchReviewModal({
   drafts: Record<string, Draft>;
   onToggleApprove: (trade: string, firmId: string) => void;
   onEditDraft: (trade: string, firmId: string, value: Draft) => void;
-  onComposeDrafts: () => Promise<DispatchSet>;
+  onComposeDrafts: (reviewed?: Record<string, Draft>) => Promise<DispatchSet>;
   onConfirm: () => void;
   sending: boolean;
   live?: boolean;
   scope?: ScopePackages | null;
   projectName?: string;
-  onPrepareDrafts?: (overrides: AttachmentOverride[]) => Promise<DispatchDraftsResponse>;
+  onPrepareDrafts?: (
+    overrides: AttachmentOverride[],
+    reviewed: Record<string, Draft>,
+  ) => Promise<DispatchDraftsResponse>;
 }) {
   const [composed, setComposed] = useState<Record<string, Draft>>({});
   const [composing, setComposing] = useState(false);
@@ -395,9 +411,17 @@ function DispatchReviewModal({
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftResult, setDraftResult] = useState<DispatchDraftsResponse | null>(null);
   const [draftError, setDraftError] = useState<string | null>(null);
+  const draftedCount = draftResult?.drafted_pairs?.length ?? draftResult?.drafted.length ?? 0;
   // The attachment gate's per-section remove/expand decisions, keyed by package_key.
   const [attachmentOverrides, setAttachmentOverrides] = useState<Record<string, SectionOverride>>({});
   const approvedCount = Object.values(approvals).reduce((n, ids) => n + ids.length, 0);
+  const selectedKeys = Object.entries(approvals)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([trade, ids]) => [...ids].sort().map((fid) => draftKey(trade, fid)));
+  const selectionKey = selectedKeys.join("\u0001");
+
+  const shown = (trade: string, fid: string): Draft =>
+    drafts[draftKey(trade, fid)] ?? composed[draftKey(trade, fid)] ?? { subject: "", body: "" };
 
   // Hand the approved bundles to the backend's Gmail drafting (direct API — no n8n), carrying the
   // gate's decisions so the assembled set matches the preview exactly. Result is surfaced honestly:
@@ -410,7 +434,12 @@ function DispatchReviewModal({
     setDraftBusy(true);
     setDraftError(null);
     setDraftResult(null);
-    onPrepareDrafts(overrides)
+    const reviewed = Object.fromEntries(
+      Object.entries(approvals).flatMap(([trade, ids]) =>
+        ids.map((fid) => [draftKey(trade, fid), shown(trade, fid)]),
+      ),
+    );
+    onPrepareDrafts(overrides, reviewed)
       .then(setDraftResult)
       .catch((e: unknown) => setDraftError(e instanceof Error ? e.message : String(e)))
       .finally(() => setDraftBusy(false));
@@ -423,19 +452,30 @@ function DispatchReviewModal({
     setDraftError(null);
   }, [approvals, drafts, attachmentOverrides]);
 
-  // (Re)compose whenever the pop-up opens or the selection changes — the composed text is
-  // the default; a person's edit (drafts) always wins and survives reopening.
+  // Compose only drafts missing from the review surface. Reopening the modal reuses what the
+  // person already saw, and adding one firm asks the backend to compose only that one firm.
   useEffect(() => {
     if (!open || approvedCount === 0) return;
     let stale = false;
     setComposing(true);
     setError(null);
-    onComposeDrafts()
+    const alreadyReviewed = { ...composed, ...drafts };
+    if (selectedKeys.every((key) => alreadyReviewed[key]?.subject && alreadyReviewed[key]?.body)) {
+      setComposing(false);
+      return;
+    }
+    onComposeDrafts(alreadyReviewed)
       .then((set) => {
         if (stale) return;
-        setComposed(
-          Object.fromEntries(set.bundles.map((b) => [`${b.trade}:${b.firm_id}`, { subject: b.email_subject, body: b.email_body }])),
-        );
+        setComposed((cur) => ({
+          ...cur,
+          ...Object.fromEntries(
+            set.bundles.map((b) => [
+              draftKey(b.trade, b.firm_id),
+              { subject: b.email_subject, body: b.email_body },
+            ]),
+          ),
+        }));
       })
       .catch((e: unknown) => !stale && setError(e instanceof Error ? e.message : String(e)))
       .finally(() => !stale && setComposing(false));
@@ -443,10 +483,7 @@ function DispatchReviewModal({
       stale = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, approvals]);
-
-  const shown = (trade: string, fid: string): Draft =>
-    drafts[`${trade}:${fid}`] ?? composed[`${trade}:${fid}`] ?? { subject: "", body: "" };
+  }, [open, selectionKey]);
 
   return (
     <Modal open={open} onClose={onClose} title="Review & edit enquiries (approve-before-send)" wide>
@@ -492,7 +529,7 @@ function DispatchReviewModal({
                   const cand = candidates.find((c) => c.firm.firm_id === fid);
                   if (!cand) return null;
                   const value = shown(trade, fid);
-                  const edited = drafts[`${trade}:${fid}`] != null;
+                  const edited = drafts[draftKey(trade, fid)] != null;
                   return (
                     <div key={fid} className="rounded-lg border border-line-soft bg-paper-soft/60 p-3">
                       <div className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -544,11 +581,11 @@ function DispatchReviewModal({
             {draftResult.message}
           </div>
         )}
-        {draftResult && (draftResult.drafted.length > 0 || draftResult.failed.length > 0) && (
+        {draftResult && (draftedCount > 0 || draftResult.failed.length > 0) && (
           <div className="rounded-lg border border-ok/40 bg-ok-bg px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold text-ink">
-                {draftResult.drafted.length} Gmail draft{draftResult.drafted.length === 1 ? "" : "s"} prepared
+                {draftedCount} Gmail draft{draftedCount === 1 ? "" : "s"} prepared
                 {draftResult.failed.length > 0 && ` · ${draftResult.failed.length} failed`}
               </span>
               <a
@@ -562,9 +599,15 @@ function DispatchReviewModal({
             </div>
             <ul className="mt-1.5 divide-y divide-line-soft">
               {draftResult.bundles.map((b) => {
-                const failure = draftResult.failed.find((f) => f.firm_id === b.firm_id);
-                const ok = draftResult.drafted.includes(b.firm_id);
-                const to = draftResult.recipients.find((r) => r.firm_id === b.firm_id)?.to;
+                const failure = draftResult.failed.find(
+                  (f) => f.firm_id === b.firm_id && (!f.trade || f.trade === b.trade),
+                );
+                const ok = draftResult.drafted_pairs?.some(
+                  (target) => target.firm_id === b.firm_id && target.trade === b.trade,
+                ) ?? draftResult.drafted.includes(b.firm_id);
+                const to = draftResult.recipients.find(
+                  (r) => r.firm_id === b.firm_id && (!r.trade || r.trade === b.trade),
+                )?.to;
                 return (
                   <li key={`${b.trade}-${b.firm_id}`} className="flex flex-wrap items-center gap-2 py-1">
                     <span className="text-ink">{b.firm_name}</span>
@@ -585,14 +628,15 @@ function DispatchReviewModal({
             Confirming prepares each enquiry in the outbox with exactly the text above — the human gate before anything leaves.
           </span>
           <div className="flex items-center gap-2">
-            {live && onPrepareDrafts && (
-              <Button variant="ghost" onClick={prepareGmailDrafts} loading={draftBusy} disabled={approvedCount === 0 || composing}>
-                Prepare Gmail drafts
+            {live && onPrepareDrafts ? (
+              <Button onClick={prepareGmailDrafts} loading={draftBusy} disabled={approvedCount === 0 || composing}>
+                Create Gmail drafts →
+              </Button>
+            ) : (
+              <Button onClick={onConfirm} loading={sending} disabled={approvedCount === 0 || composing}>
+                Confirm — write {approvedCount} enquir{approvedCount === 1 ? "y" : "ies"} →
               </Button>
             )}
-            <Button onClick={onConfirm} loading={sending} disabled={approvedCount === 0 || composing}>
-              Confirm — write {approvedCount} enquir{approvedCount === 1 ? "y" : "ies"} →
-            </Button>
           </div>
         </div>
       </div>

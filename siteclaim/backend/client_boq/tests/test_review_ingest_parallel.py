@@ -130,12 +130,12 @@ def test_doc_names_keep_first_seen_input_order(make_part, stub):
     assert parsed.documents == [parts[0][1], parts[1][1]]
 
 
-def test_a_part_with_no_file_contributes_nothing_and_does_not_crash(make_part, stub):
+def test_a_part_with_no_file_fails_closed_instead_of_shrinking_the_pack(make_part, stub):
     stub(RecordingClient())
     ghost = (PartSpec(n=9, abbr="GHO", slug="gho", title="Missing", start=1, end=3,
                       category="contract-conditions"), "")
-    parsed = s01_ingest.ingest_from_parts([make_part(1, "AAA", 2), ghost], "T")
-    assert all(not c.part_id.startswith("09") for c in parsed.clauses)
+    with pytest.raises(s01_ingest.IncompleteReviewRead, match="split PDF is missing"):
+        s01_ingest.ingest_from_parts([make_part(1, "AAA", 2), ghost], "T")
 
 
 # ---------------------------------------------------------------------------
@@ -195,16 +195,13 @@ def test_the_denominator_is_calls_not_parts(make_part, stub):
 
 
 # ---------------------------------------------------------------------------
-# One bad chunk is a gap, never a crash
+# One bad chunk stops the approvable review
 # ---------------------------------------------------------------------------
-def test_one_failing_chunk_yields_a_gap_not_an_exception(make_part, stub):
-    """`run_calls` re-raises the first exception `map` sees, so `_structure`'s swallow MUST stay
-    inside the worker. If it moved outside, one unreadable chunk of one part would lose the whole
-    document set — which is precisely the failure the swallow was written for."""
+def test_one_failing_chunk_fails_closed(make_part, stub):
+    """A smaller register is indistinguishable from a clean one, so one unread chunk is fatal."""
     client = stub(RecordingClient(fail_on="p3 "))
-    parsed = s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T")
-    assert len(parsed.clauses) == len(client.calls) - 1     # exactly one gap
-    assert parsed.clauses                                    # and the rest survived
+    with pytest.raises(s01_ingest.IncompleteReviewRead, match="could not be structured"):
+        s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T")
 
 
 def test_a_failing_chunk_still_advances_the_bar(make_part, stub):
@@ -212,8 +209,9 @@ def test_a_failing_chunk_still_advances_the_bar(make_part, stub):
     reports the run as hung when it is merely lossy — and the gap is reported elsewhere."""
     client = stub(RecordingClient(fail_on="p3 "))
     seen: list[tuple[int, int]] = []
-    s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T",
-                                 count_cb=lambda d, t: seen.append((d, t)))
+    with pytest.raises(s01_ingest.IncompleteReviewRead):
+        s01_ingest.ingest_from_parts([make_part(1, "AAA", 12)], "T",
+                                     count_cb=lambda d, t: seen.append((d, t)))
     assert seen[-1] == (len(client.calls), len(client.calls))
 
 
@@ -234,5 +232,5 @@ def test_a_deferred_specification_still_produces_its_own_note(make_part, stub):
     notes: list[str] = []
     parts = [make_part(1, "PS", 4, category="specifications"), make_part(2, "CC", 4)]
     s01_ingest.ingest_from_parts(parts, "T", on_note=notes.append,
-                                 skip_categories=s01_ingest.skip_set())
+                                 skip_categories=s01_ingest.skip_set(include_specifications=False))
     assert any("read only on request" in n for n in notes)

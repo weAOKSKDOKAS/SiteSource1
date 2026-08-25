@@ -244,11 +244,20 @@ export function SiteTab({
           />
           <span className="ml-auto font-cb-mono text-[10px] text-cb-faint">
             {schedule.meta.source_sheet || "sheet not named"}
+            {schedule.meta.schedule_revision ? ` · take-off r${schedule.meta.schedule_revision}` : ""}
             {schedule.meta.confirmed_by
               ? ` · confirmed ${schedule.meta.confirmed_by}`
               : " · not confirmed"}
           </span>
         </header>
+
+        {Object.values(schedule.meta.stale_dependencies ?? {}).some((count) => count > 0) && (
+          <div className="flex-none border-b border-cb-bad-line bg-cb-bad-tint px-4 py-2 font-cb-sans text-[10.5px] leading-[1.5] text-cb-bad-dark">
+            The take-off changed. Earlier map corrections, access classes, or hole groups are kept
+            for audit but are not being used. Recheck those Site decisions against this drawing
+            revision before final pricing.
+          </div>
+        )}
 
         {view === "import" ? (
           // A re-read is a better reading of the same drawing, not a new document. It lands
@@ -1243,20 +1252,22 @@ function GroupsView({
   onChanged: () => void;
   onError: (msg: string) => void;
 }) {
-  const [openLabel, setOpenLabel] = useState<string | null>(null);
-  const current = groups?.groups.find((g) => g.label === openLabel) ?? groups?.groups[0] ?? null;
+  const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  const current = groups?.groups.find((g) => g.group_id === openGroupId) ?? groups?.groups[0] ?? null;
 
   const addGroup = async () => {
     const unassigned = schedule.stations
       .filter((s) => !schedule.classes[s.station]?.group_id)
       .map((s) => s.station);
     const label = `Group ${(groups?.groups.length ?? 0) + 1}`;
+    const groupId = `group-${crypto.randomUUID()}`;
     try {
-      await api.saveGroup(setId, label.toLowerCase().replace(/\s+/g, "-"), {
+      await api.saveGroup(setId, groupId, {
+        group_id: groupId,
         label,
         stations: unassigned,
       });
-      setOpenLabel(label);
+      setOpenGroupId(groupId);
       onChanged();
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -1282,12 +1293,12 @@ function GroupsView({
       <div className="flex items-center gap-2 border-b border-cb-border px-4 py-2">
         {(groups?.groups ?? []).map((g) => (
           <button
-            key={g.label}
+            key={g.group_id}
             type="button"
-            onClick={() => setOpenLabel(g.label)}
+            onClick={() => setOpenGroupId(g.group_id)}
             className={cx(
               "cb-press rounded-cb-btn border px-2.5 py-1 font-cb-sans text-[10.5px]",
-              current?.label === g.label
+              current?.group_id === g.group_id
                 ? "border-cb-brass bg-cb-selected font-semibold text-cb-ink-text"
                 : "border-cb-border bg-white text-cb-muted",
             )}
@@ -1310,7 +1321,7 @@ function GroupsView({
         </div>
       ) : (
         <GroupEditor
-          key={current.label}
+          key={current.group_id}
           setId={setId}
           group={current}
           allGroups={groups?.groups ?? []}
@@ -1378,7 +1389,7 @@ function GroupEditor({
   const save = async () => {
     setBusy(true);
     try {
-      await api.saveGroup(setId, group.label.toLowerCase().replace(/\s+/g, "-"), draft);
+      await api.saveGroup(setId, group.group_id, draft);
       onSaved();
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -1387,8 +1398,6 @@ function GroupEditor({
     }
   };
 
-  const slugOf = (label: string) => label.toLowerCase().replace(/\s+/g, "-");
-
   /** Move one hole to `targetLabel`, or ungroup it (null). TWO writes on a move — the source
    *  group loses it, the target gains it — because the group's own station list is the
    *  membership authority and a one-sided write double-counts the hole. */
@@ -1396,11 +1405,11 @@ function GroupEditor({
     setBusy(true);
     try {
       const source = { ...draft, stations: draft.stations.filter((s) => s !== station) };
-      await api.saveGroup(setId, slugOf(group.label), source);
+      await api.saveGroup(setId, group.group_id, source);
       if (targetLabel !== null) {
         const target = allGroups.find((g) => g.label === targetLabel);
         if (target) {
-          await api.saveGroup(setId, slugOf(target.label),
+          await api.saveGroup(setId, target.group_id,
             { ...target, stations: [...target.stations, station] });
         }
       }
@@ -1448,7 +1457,7 @@ function GroupEditor({
             void (async () => {
               setBusy(true);
               try {
-                await api.deleteGroup(setId, group.label.toLowerCase().replace(/\s+/g, "-"));
+                await api.deleteGroup(setId, group.group_id);
                 onSaved();
               } catch (e) {
                 onError(e instanceof Error ? e.message : String(e));

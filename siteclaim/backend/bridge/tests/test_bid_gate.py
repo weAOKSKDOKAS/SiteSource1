@@ -61,13 +61,25 @@ def _decide(verdict: str, rationale: str = "because") -> None:
 
 
 class TestTheMode:
-    def test_it_is_soft_by_default(self, monkeypatch):
+    def test_live_is_hard_by_default(self, monkeypatch):
         monkeypatch.delenv("BID_GATE", raising=False)
+        monkeypatch.setenv("DEMO_MODE", "false")
+        assert gates.bid_gate_mode() == "hard"
+
+    def test_demo_is_soft_by_default(self, monkeypatch):
+        monkeypatch.delenv("BID_GATE", raising=False)
+        monkeypatch.setenv("DEMO_MODE", "true")
         assert gates.bid_gate_mode() == "soft"
 
-    def test_an_unreadable_value_reads_as_soft(self, monkeypatch):
-        """A deployment that 409s for a reason nobody typed is the harder failure to diagnose."""
+    def test_an_unreadable_value_fails_closed_in_live(self, monkeypatch):
+        monkeypatch.setenv("DEMO_MODE", "false")
         for value in ("HARDish", "true", "1", "  "):
+            monkeypatch.setenv("BID_GATE", value)
+            assert gates.bid_gate_mode() == "hard", value
+
+    def test_an_unreadable_value_stays_soft_in_demo(self, monkeypatch):
+        monkeypatch.setenv("DEMO_MODE", "true")
+        for value in ("HARDish", "  "):
             monkeypatch.setenv("BID_GATE", value)
             assert gates.bid_gate_mode() == "soft", value
 

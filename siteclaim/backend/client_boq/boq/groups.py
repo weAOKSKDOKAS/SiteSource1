@@ -87,6 +87,9 @@ class HoleShape(BaseModel):
 class HoleGroup(BaseModel):
     """A set of holes one spread works, and the conditions that make it different from the others."""
 
+    # Stable database identity. Labels are display text and may change; using a slug of the label
+    # as the write key created a second group on rename and could overwrite another group.
+    group_id: str = ""
     label: str = ""
     stations: list[str] = Field(default_factory=list)
     access_class: str = ""                  # the estimator's; blank until he decides
@@ -145,6 +148,31 @@ class HoleGroup(BaseModel):
 
     def ready(self) -> list[str]:
         """What is still missing before this group can be priced. Empty means ready."""
+        missing: list[str] = []
+        if not self.stations:
+            missing.append("at least one station")
+        if not self.access_class:
+            missing.append("access class")
+        if not self.transport:
+            missing.append("how the spread reaches the holes")
+        if self.soil_m > 0 and self.soil_output <= 0:
+            missing.append("soil output (m/day)")
+        if self.rock_m > 0 and self.rock_output <= 0:
+            missing.append("rock output (m/day)")
+        if self.rigs < 1:
+            missing.append("at least one rig")
+        if not self.basis.strip():
+            missing.append("basis for the production/access decisions")
+        return missing
+
+    def simulation_ready(self) -> list[str]:
+        """Only the inputs needed to preview production days.
+
+        Access transport and written basis are required before money can use a group, but neither
+        changes the day simulation. Keeping the preview available while those decisions are still
+        being made lets the estimator compare options without accidentally declaring the group
+        commercially ready.
+        """
         missing: list[str] = []
         if not self.access_class:
             missing.append("access class")

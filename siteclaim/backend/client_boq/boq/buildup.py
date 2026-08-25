@@ -140,10 +140,15 @@ def build_spread(programme: Programme, model: CostingModel) -> Spread:
     per_site = model.value("site_team_per_site", 1.0)
     site_teams = sites * per_site
 
-    # THE GFT IS PER RIG-GROUP. Counted off the UNROUNDED rig count, as the template counted
-    # supervision: 6.1 rigs genuinely needs a second GFT, and rounding the rigs first would hide it.
+    # THE GFT IS PER CONFIRMED RIG-GROUP. `rigs_exact` remains the mathematical floor evidence;
+    # supervision and duration follow the execution choice the estimator actually confirmed.
     gft_ratio = model.value("gft_ratio", 6.0) or 6.0
-    gfts = math.ceil(programme.rigs_exact / gft_ratio) if programme.rigs_exact > 0 else 0
+    selected_rigs = programme.selected_rigs or max(1, programme.rigs_required)
+    selected_duration = (
+        programme.selected_duration_work_days
+        or (programme.work_days / selected_rigs if selected_rigs else 0.0)
+    )
+    gfts = math.ceil(selected_rigs / gft_ratio) if selected_rigs > 0 else 0
 
     spread = Spread(
         rows=rows,
@@ -156,9 +161,9 @@ def build_spread(programme: Programme, model: CostingModel) -> Spread:
     spread.rig_cost_programme = spread.cost_per_rig_day * programme.work_days
     spread.rig_cost_programme_p90 = spread.cost_per_rig_day * programme.work_days_p90
     spread.site_team_cost_programme = (
-        spread.cost_per_contract_day * site_teams * programme.work_days_available_per_rig)
+        spread.cost_per_contract_day * site_teams * selected_duration)
     spread.gft_cost_programme = (
-        spread.cost_per_gft_day * gfts * programme.work_days_available_per_rig)
+        spread.cost_per_gft_day * gfts * selected_duration)
     return spread
 
 
@@ -338,23 +343,23 @@ def _row(basis: ItemBasis, programme: Programme, model: CostingModel,
                           f"= {row.quantity:,.1f} days × {rig_day:,.2f} per rig-day")
 
     elif basis.driver == DRIVER_SITE_TEAM:
-        row.quantity = spread.site_teams * programme.work_days_available_per_rig
+        row.quantity = spread.site_teams * programme.selected_duration_work_days
         row.unit_cost = spread.cost_per_contract_day
         row.total_cost = spread.site_team_cost_programme
         row.derivation = (f"{spread.site_count:g} site(s) × {spread.site_team_per_site:g} team(s) "
                           f"per site = {spread.site_teams:g} × "
-                          f"{programme.work_days_available_per_rig:,.0f} contract-days × "
+                          f"{programme.selected_duration_work_days:,.1f} selected work-days × "
                           f"{spread.cost_per_contract_day:,.2f} per day. The site team manages a "
                           f"SITE — it does not move with the rig count. Recovered in Bill 1, "
                           f"never inside a drilling rate.")
 
     elif basis.driver == DRIVER_GFT:
-        row.quantity = spread.gfts_required * programme.work_days_available_per_rig
+        row.quantity = spread.gfts_required * programme.selected_duration_work_days
         row.unit_cost = spread.cost_per_gft_day
         row.total_cost = spread.gft_cost_programme
-        row.derivation = (f"ceil({programme.rigs_exact:.2f} rigs ÷ {spread.gft_ratio:g}) = "
+        row.derivation = (f"ceil({programme.selected_rigs} selected rigs ÷ {spread.gft_ratio:g}) = "
                           f"{spread.gfts_required} GFT(s) × "
-                          f"{programme.work_days_available_per_rig:,.0f} contract-days × "
+                          f"{programme.selected_duration_work_days:,.1f} selected work-days × "
                           f"{spread.cost_per_gft_day:,.2f} per day. The GFT manages RIGS — a "
                           f"different resource from the site team.")
         if spread.gfts_required and spread.cost_per_gft_day <= 0:
@@ -366,13 +371,20 @@ def _row(basis: ItemBasis, programme: Programme, model: CostingModel,
 
     elif basis.driver == DRIVER_FIXED:
         parts = []
+        one_mobilisation = 0.0
         for component in basis.components:
             rate = model.value(component.rate_key)
             qty = model.value(component.qty_key, 1.0)
-            row.total_cost += rate * qty
+            one_mobilisation += rate * qty
             parts.append(f"{component.label or component.rate_key} {rate:,.0f} × {qty:g}")
-        row.quantity = 1.0
-        row.derivation = " + ".join(parts)
+        row.quantity = float(programme.selected_mobilisations)
+        row.unit_cost = one_mobilisation
+        row.total_cost = one_mobilisation * row.quantity
+        row.derivation = (
+            (" + ".join(parts) or "no mobilisation components")
+            + f" = {one_mobilisation:,.2f} per mobilisation × "
+            + f"{programme.selected_mobilisations} selected mobilisation(s)"
+        )
         if not basis.components:
             row.problem = (f"{basis.label!r} is a fixed cost with no components, so it prices at "
                            f"nothing. Add what it is made of, or remove the row.")

@@ -97,25 +97,29 @@ def require_bid_to_proceed(conn: sqlite3.Connection, set_id: str) -> Optional[st
     return value is not optional to handle: a caller that drops it turns a warned bypass into a
     silent one.
 
-    ``conn`` is accepted for symmetry with ``require_approved_review`` and is deliberately unused —
-    the bid decision is keyed on ``run_ref`` and read through the bridge's own connection, so
-    threading this one through would open a second handle on the same database for no gain.
+    ``conn`` is accepted for symmetry with ``require_approved_review``. The bid record is read
+    through its owning module, which also checks whether its captured review basis is still current.
     """
     from bridge import bid as bid_mod
     from client_boq.gates import (
         BID_GATE_CLARIFY,
         BID_GATE_NO_BID,
+        BID_GATE_STALE,
         BID_GATE_UNDECIDED,
         bid_gate_is_soft,
     )
 
     decision = bid_mod.load_bid_decision(set_id)
     verdict = (decision or {}).get("verdict", "")
-    if verdict == bid_mod.BID:
+    if verdict == bid_mod.BID and (decision or {}).get("current", True):
         return None
 
-    warning = {bid_mod.NO_BID: BID_GATE_NO_BID,
-               bid_mod.CLARIFY: BID_GATE_CLARIFY}.get(verdict, BID_GATE_UNDECIDED)
+    warning = (
+        BID_GATE_STALE
+        if verdict == bid_mod.BID
+        else {bid_mod.NO_BID: BID_GATE_NO_BID,
+              bid_mod.CLARIFY: BID_GATE_CLARIFY}.get(verdict, BID_GATE_UNDECIDED)
+    )
     if bid_gate_is_soft():
         return warning
     raise BidNotDecided(
@@ -468,9 +472,9 @@ def confirm_routes(set_id: str, decisions: dict[str, str], *, decided_by: str = 
     build-up, or a subcontractor's quote). Seeding one estimate per self-perform package would
     create N documents where the tender needs one.
 
-    It also never calls the procurement ``/route/confirm``, which seeds only when a ``scope`` is
-    supplied — so that endpoint keeps working exactly as it does today, unedited, and remains the
-    sole writer of ``package_routes.chosen_route``.
+    The bridge and procurement dashboard share ``package_routes`` for the canonical Layer-4 answer.
+    ``bridge_route_decisions`` remains as the bridge's compatibility/audit mirror, written in the
+    same transaction; two screens can no longer disagree about the same package.
     """
     from schemas.routing import ROUTES, SELF_PERFORM, SUBLET
 
@@ -530,6 +534,14 @@ def confirm_routes(set_id: str, decisions: dict[str, str], *, decided_by: str = 
             "decided_at = excluded.decided_at",
             [(ref, key, route, decided_by, stamp) for key, route in decisions.items()],
         )
+        # Converge the bridge and procurement read models in the SAME transaction. The proposal
+        # validation above guarantees every key exists; checking rowcount one-by-one would only
+        # repeat that query and make the two writes easier to drift apart later.
+        conn.executemany(
+            "UPDATE package_routes SET chosen_route = ?, decided_by = ?, decided_at = ? "
+            "WHERE run_ref = ? AND package_key = ?",
+            [(route, decided_by, stamp, ref, key) for key, route in decisions.items()],
+        )
         conn.commit()
         stored = load_decisions(conn, ref)
     finally:
@@ -542,5 +554,5 @@ def confirm_routes(set_id: str, decisions: dict[str, str], *, decided_by: str = 
         "self_perform_packages": [d["package_key"] for d in stored if d["chosen_route"] == SELF_PERFORM],
         "sublet_packages": [d["package_key"] for d in stored if d["chosen_route"] == SUBLET],
         # Same field name and shape as `/route/analyze`'s notes, so one renderer serves both.
-        "notes": [gate_note] if gate_note else [],
+        "notes": [note for note in (gate_note, bid_note) if note],
     }

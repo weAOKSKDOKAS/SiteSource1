@@ -15,20 +15,23 @@ from __future__ import annotations
 import time as _time
 
 import base64
+import hashlib
 import io
+import json
 import math
 import os
 import re
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from client_boq import criteria_loader, criteria_store, jobs, models, rates_store, store
+from client_boq.company_profile import CompanyProfile
 from client_boq.boq import access as boq_access
 from client_boq.boq import allocate as boq_allocate
 from client_boq.boq import approach as boq_approach
@@ -115,6 +118,13 @@ def _actor(x_cboq_actor: str = Header(default="", alias="X-CBOQ-Actor")) -> str:
 class GateState(BaseModel):
     set_id: str
     review_approved: bool
+    approval_recorded: bool = False
+    approved_by: str = ""
+    approved_at: str = ""
+    approval_note: str = ""
+    approved_basis_hash: str = ""
+    current_basis_hash: str = ""
+    basis_current: bool = False
     # Queries deliberately do not block approval, so the count has to travel with the gate state:
     # an open question that stops being visible is the one real risk of the non-blocking choice.
     queries_raised: list[str] = Field(default_factory=list)
@@ -271,7 +281,8 @@ def _status_counts(register: DepartureRegister) -> dict[str, int]:
 # Presentation order for the actionable line list (locked decision 1A: actionable first).
 _ACTIONABLE_ORDER = {
     STATUS_RULE_FLAGGED: 0, STATUS_CITATION_FAILED: 1, STATUS_CANDIDATE: 2,
-    STATUS_UNCOVERED: 3, STATUS_CONFIRMED: 4, STATUS_DISMISSED: 5,
+    STATUS_UNCOVERED: 3, STATUS_UNRESOLVED: 4, STATUS_QUERY: 5,
+    STATUS_CONFIRMED: 6, STATUS_DISMISSED: 7,
 }
 
 
@@ -339,10 +350,10 @@ def _result_payload(register: DepartureRegister) -> dict:
     and the cash-flow section. ``items`` keeps the full canonical list (stable item numbers the approve
     endpoint references)."""
     items = register.items
-    actionable = sorted(
-        (i for i in items if i.status != STATUS_UNRESOLVED),
-        key=lambda i: (_ACTIONABLE_ORDER.get(i.status, 9), i.item),
-    )
+    # An unanswered criterion is still a risk position. It used to be hidden in a read-only count,
+    # which made a complete human disposition impossible while the gate still opened. It remains
+    # grouped for orientation, and is now also a line the reviewer can confirm/dismiss/query.
+    actionable = sorted(items, key=lambda i: (_ACTIONABLE_ORDER.get(i.status, 9), i.item))
     unresolved = [i for i in items if i.status == STATUS_UNRESOLVED]
     return {
         "set_id": register.set_id,
@@ -363,6 +374,7 @@ def _result_payload(register: DepartureRegister) -> dict:
             },
             "aligned": [a.model_dump() for a in register.aligned],
             "cashflow": register.cashflow.model_dump() if register.cashflow else None,
+            "criteria_snapshot": [criterion.model_dump() for criterion in register.criteria_snapshot],
             "items": [i.model_dump() for i in items],
         },
     }
@@ -957,15 +969,19 @@ def post_ingest_changes_approve(req: ChangeApproval, actor: str = Depends(_actor
     """
     pairs = [(m.filename, m.part_id) for m in req.mappings if m.filename and m.part_id]
     try:
-        applied, reopened, overtaken = ingest_run.apply_document(req.set_id, req.doc_id, pairs)
+        applied, reopened, overtaken = ingest_run.apply_document(
+            req.set_id, req.doc_id, pairs, actor=actor,
+        )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        status = 404 if str(exc).startswith("No document") else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     conn = store.get_conn()
     try:
         store.touch_set(conn, req.set_id, actor)
     finally:
         conn.close()
     notes = [f"{len(applied)} part(s) moved to a new revision."]
+    notes.append("The previous review sign-off was reopened because the accepted tender basis changed.")
     if reopened:
         notes.append(f"{len(reopened)} register line(s) were reopened for re-review.")
     if overtaken:
@@ -1400,6 +1416,10 @@ class CompanySettings(BaseModel):
     contact_number: str = ""
 
 
+class CompanyWebsiteRequest(BaseModel):
+    website_url: str
+
+
 # The keys the letterhead lives under, prefixed so the settings table stays legible as it grows.
 COMPANY_KEYS = ("letter.company_name", "letter.company_address",
                 "letter.contact_name", "letter.contact_number")
@@ -1409,6 +1429,45 @@ def _company_settings(conn) -> dict:
     """The stored letterhead, as the field names ``LetterMeta`` uses. Blank means unset, which the
     Offer screen says out loud rather than papering over with a plausible company name."""
     return {key.split(".", 1)[1]: store.get_setting(conn, key) for key in COMPANY_KEYS}
+
+
+@router.get("/company-profile")
+def get_company_profile() -> dict:
+    """The approved company capability library. A pure read used by routing and Tender Brain."""
+    from client_boq.company_profile import load_profile
+
+    return load_profile().model_dump()
+
+
+@router.put("/company-profile")
+def put_company_profile(req: CompanyProfile,
+                        actor: str = Depends(_actor)) -> dict:
+    """Save the HUMAN-reviewed profile. Website analysis only drafts this same shape."""
+    from client_boq.company_profile import save_profile
+
+    try:
+        return save_profile(req, actor).model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/company-profile/website-draft")
+def post_company_website_draft(req: CompanyWebsiteRequest) -> dict:
+    """Read a public company page and propose capabilities; never saves or routes anything."""
+    from client_boq.company_profile import draft_from_website, load_profile
+
+    if demo_mode():
+        raise HTTPException(
+            status_code=409,
+            detail=("Website analysis is disabled in DEMO because DEMO opens no network. Add the "
+                    "website link and capabilities manually, or switch to LIVE to draft them."),
+        )
+    try:
+        return draft_from_website(req.website_url, load_profile()).model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # provider/transport failures are actionable, not an opaque 500
+        raise HTTPException(status_code=502, detail=f"The company website could not be analysed: {exc}") from exc
 
 
 @router.get("/settings")
@@ -2159,7 +2218,7 @@ def get_ingest_download(set_id: str, include_source: bool = False) -> Response:
 # REVIEW — run (job in live, inline in DEMO), status, register
 # ---------------------------------------------------------------------------
 def _run_review_job(job_id: str, uploads: list[RawUpload], project_name: str,
-                    set_id: str = "", include_specifications: bool = False) -> None:
+                    set_id: str = "", include_specifications: bool = True) -> None:
     """Background worker: run the review and record progress/result/error on the job."""
     try:
         _begin(job_id, "ingesting")
@@ -2182,7 +2241,7 @@ def post_review_run(
     files: Optional[list[UploadFile]] = File(None),
     project_name: str = Form(""),
     set_id: str = Form(""),
-    include_specifications: bool = Form(False),
+    include_specifications: bool = Form(True),
 ) -> JobState:
     """Run REVIEW (s01→…→s08) over a document set. Live: kick off a background job and poll
     ``/review/status/{job_id}``. DEMO: run inline and return the register offline (no job, no
@@ -2195,10 +2254,9 @@ def post_review_run(
       split manifest has not been approved.
     * ``files`` — loose documents reviewed directly, for a single document with nothing to split.
 
-    ``include_specifications`` reads the specification tree too. Off by default: on CEDD
-    ND/2025/04 that category is ~150 of 206 parts and is mostly appendices — borehole logs, test
-    schedules — which carry no contractual position. The deferred parts are NAMED in the run's
-    notes rather than dropped, and re-running with this set reads them.
+    ``include_specifications`` reads the specification tree too and defaults on: specifications,
+    schedules and drawings can change scope, methodology and mobilisation. Turning it off requests
+    a visibly partial run; every deferred part is named in the run's notes.
     """
     uploads: list[RawUpload] = [
         (f.filename or "document", f.content_type, f.file.read()) for f in (files or [])
@@ -2257,6 +2315,7 @@ class ReviewApproval(BaseModel):
     # to live — the column was on the model and nothing wrote it.
     negotiations: dict[int, str] = Field(default_factory=dict)
     approved: bool = True  # open the review→estimate gate
+    note: str = ""
 
 
 @router.post("/review/approve", response_model=GateState)
@@ -2275,14 +2334,65 @@ def post_review_approve(req: ReviewApproval, actor: str = Depends(_actor)) -> Ga
     bad = {v for v in req.decisions.values() if v not in HUMAN_VERDICTS}
     if bad:
         raise HTTPException(status_code=422, detail=f"decisions must be one of {sorted(HUMAN_VERDICTS)}; got {sorted(bad)}")
+    if req.approved and not actor and not demo_mode():
+        raise HTTPException(
+            status_code=422,
+            detail="Choose your team profile before closing the review register; the sign-off must name who approved it.",
+        )
 
     conn = store.get_conn()
     try:
         register = store.load_register(conn, req.set_id)
         if register is None:
             raise HTTPException(status_code=404, detail=f"No review register for set {req.set_id!r}.")
+        item_numbers = {item.item for item in register.items}
+        unknown = (set(req.decisions) | set(req.negotiations)) - item_numbers
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown register item number(s): {sorted(unknown)}. Refresh the register and try again.",
+            )
+
+        # Validate the complete would-be result before the first write. Closing a register means
+        # every machine finding received a human disposition; omission is not an approval decision.
+        citation_blocked: list[int] = []
+        still_open: list[int] = []
+        empty_queries: list[int] = []
+        for item in register.items:
+            verdict = req.decisions.get(item.item, item.status)
+            if verdict == STATUS_CONFIRMED and item.status == STATUS_CITATION_FAILED:
+                citation_blocked.append(item.item)
+            if req.decisions.get(item.item) == STATUS_QUERY:
+                question = (
+                    req.negotiations.get(item.item, item.contractor_response)
+                    or item.amendment_proposal or item.proposed_position or item.rationale
+                ).strip()
+                if not question:
+                    empty_queries.append(item.item)
+            if req.approved and verdict not in HUMAN_VERDICTS:
+                still_open.append(item.item)
+        if citation_blocked:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"Item(s) {citation_blocked} have failed citations and cannot be confirmed "
+                        "until re-reviewed. Dismiss them or raise a query instead."),
+            )
+        if empty_queries:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Write the question to ask for register item(s) {empty_queries} before marking them Query.",
+            )
+        if still_open:
+            preview = still_open[:12]
+            suffix = "" if len(still_open) <= 12 else f" and {len(still_open) - 12} more"
+            raise HTTPException(
+                status_code=409,
+                detail=(f"The register cannot close with {len(still_open)} finding(s) still carrying "
+                        f"machine status: {preview}{suffix}. Confirm, dismiss, or query every finding first."),
+            )
+
         parsed = store.load_parsed(conn, req.set_id)
-        clause_index = parsed.clause_index() if parsed is not None else {}
+        clause_index = parsed.clause_multimap() if parsed is not None else {}
         raised: list[str] = []
         for item in register.items:
             # Negotiation text is recorded independently of a verdict, so that editing what you
@@ -2293,11 +2403,6 @@ def post_review_approve(req: ReviewApproval, actor: str = Depends(_actor)) -> Ga
             verdict = req.decisions.get(item.item)
             if verdict is None:
                 continue
-            if verdict == STATUS_CONFIRMED and item.status == STATUS_CITATION_FAILED:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Item {item.item} has a failed citation and cannot be confirmed until re-reviewed.",
-                )
             item.status = verdict
             # Who recorded it — the difference between a "CONFIRMED BY R. LAM" chip that means
             # something and one that decorates. "" when nobody identified themselves.
@@ -2305,7 +2410,10 @@ def post_review_approve(req: ReviewApproval, actor: str = Depends(_actor)) -> Ga
             if verdict == STATUS_QUERY:
                 # The line stays open: the question is asked, not answered.
                 item.register_status = "open"
-                clause = clause_index.get(item.clause)
+                clause, _resolved_key = s08_citation_verify.resolve_clause(
+                    clause_index, item.clause, quote=item.cited_text,
+                    prefer_part_id=item.part_id,
+                )
                 rfi = store.save_rfi(conn, req.set_id, RFIItem(
                     origin=models.RFI_FROM_REGISTER,
                     register_item=item.item,
@@ -2318,19 +2426,36 @@ def post_review_approve(req: ReviewApproval, actor: str = Depends(_actor)) -> Ga
                     question=(item.contractor_response or item.amendment_proposal
                               or item.proposed_position or item.rationale),
                     context=item.cited_text,
-                ))
+                ), commit=False)
                 raised.append(rfi.rfi_id)
             else:
                 item.register_status = "closed"
-        store.save_register(conn, register)
-        store.set_review_approved(conn, req.set_id, req.approved)
-        store.touch_set(conn, req.set_id, actor)
+        # One transaction: a gate can never be closed if its line verdicts or generated RFIs failed
+        # to persist. Every validation above ran before this point.
+        store.save_register(conn, register, commit=False)
+        approval_actor = actor or ("demo-operator" if demo_mode() and req.approved else "")
+        store.set_review_approved(
+            conn, req.set_id, req.approved, actor=approval_actor, note=req.note, commit=False,
+        )
+        store.touch_set(conn, req.set_id, actor, commit=False)
+        conn.commit()
+        state = store.review_approval_state(conn, req.set_id)
         return GateState(
             set_id=req.set_id,
-            review_approved=store.review_is_approved(conn, req.set_id),
+            review_approved=state["approved"],
+            approval_recorded=state["approval_recorded"],
+            approved_by=state["approved_by"],
+            approved_at=state["approved_at"],
+            approval_note=state["approval_note"],
+            approved_basis_hash=state["approved_basis_hash"],
+            current_basis_hash=state["current_basis_hash"],
+            basis_current=state["basis_current"],
             queries_raised=raised,
             open_queries=store.open_rfi_count(conn, req.set_id),
         )
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -2340,9 +2465,17 @@ def get_gate(set_id: str) -> GateState:
     """The current review→estimate gate state for a document set, with the open-query count."""
     conn = store.get_conn()
     try:
+        state = store.review_approval_state(conn, set_id)
         return GateState(
             set_id=set_id,
-            review_approved=store.review_is_approved(conn, set_id),
+            review_approved=state["approved"],
+            approval_recorded=state["approval_recorded"],
+            approved_by=state["approved_by"],
+            approved_at=state["approved_at"],
+            approval_note=state["approval_note"],
+            approved_basis_hash=state["approved_basis_hash"],
+            current_basis_hash=state["current_basis_hash"],
+            basis_current=state["basis_current"],
             open_queries=store.open_rfi_count(conn, set_id),
         )
     finally:
@@ -3943,7 +4076,7 @@ def get_access_board(set_id: str, radius_m: float = 250.0) -> dict:
     """
     conn = store.get_conn()
     try:
-        schedule, _meta = store.load_station_schedule(conn, set_id)
+        schedule, schedule_meta = store.load_station_schedule(conn, set_id)
         classes = store.load_station_classes(conn, set_id) if schedule else {}
         registrations = store.load_sheet_registrations(conn, set_id) if schedule else []
         board_road_points = store.load_road_points(conn, set_id) if schedule else []
@@ -4090,6 +4223,19 @@ def post_station_schedule(req: StationScheduleRequest, actor: str = Depends(_act
     is no longer the thing on the screen — the same rule the register applies when an addendum
     rewrites a clause somebody had already ruled on.
     """
+    if req.confirm and not actor:
+        raise HTTPException(
+            status_code=422,
+            detail="Choose your team profile before confirming the drawing take-off.",
+        )
+    if req.confirm and not req.schedule.usable():
+        raise HTTPException(
+            status_code=409,
+            detail=("This take-off cannot be confirmed while it contains unread, empty, duplicate "
+                    "or inconsistent rows. Save it as a draft, settle every named problem, then "
+                    "confirm the corrected reading."),
+        )
+
     conn = store.get_conn()
     try:
         store.save_station_schedule(conn, req.set_id, req.schedule,
@@ -4437,6 +4583,21 @@ def post_station_class(req: StationClassRequest, actor: str = Depends(_actor)) -
                    f"{', '.join(CLASSES)}.")
     conn = store.get_conn()
     try:
+        schedule, meta = store.load_station_schedule(conn, req.set_id)
+        if schedule is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Read and confirm the station schedule before classifying a hole.")
+        if not schedule.usable():
+            raise HTTPException(
+                status_code=409,
+                detail=("Settle the unread, duplicate or inconsistent station rows before "
+                        "recording an access class."))
+        station_names = {row.station for row in (*schedule.stations, *schedule.trial_pits)}
+        if req.station not in station_names:
+            raise HTTPException(
+                status_code=404,
+                detail=f"{req.station!r} is not a station in the current confirmed take-off.")
         store.save_station_class(conn, req.set_id, req.station, access_class=req.access_class,
                                  group_id=req.group_id, actor=actor)
         classes = store.load_station_classes(conn, req.set_id)
@@ -4488,8 +4649,12 @@ def get_hole_groups(set_id: str, rev: Optional[int] = None) -> dict:
             group = boq_groups.summarise(group, schedule)
         assigned = {classes.get(name, {}).get("access_class", "") for name in group.stations}
         assigned.discard("")
-        if len(assigned) == 1 and not group.access_class:
-            group = group.model_copy(update={"access_class": assigned.pop()})
+        if len(assigned) == 1:
+            # Hole classifications are authoritative. A stored group class is only a historical
+            # convenience and must not survive a later reclassification of its members.
+            group = group.model_copy(update={"access_class": next(iter(assigned))})
+        elif len(assigned) > 1:
+            group = group.model_copy(update={"access_class": ""})
         group, source = boq_outputs.apply_to_group(group, book)
         filled.append(group)
         sources[group.label] = {k: v.model_dump() for k, v in source.items()}
@@ -4501,6 +4666,16 @@ def get_hole_groups(set_id: str, rev: Optional[int] = None) -> dict:
         # `unassigned()` counts holes inside groups only, so 91 stations and no groups reported
         # 0 unassigned — every hole classed, on a tender where none of them was.
         total_holes=len(schedule.stations) if schedule is not None else None)
+    not_ready = plan.not_ready()
+    for group in filled:
+        member_classes = {
+            classes.get(name, {}).get("access_class", "") for name in group.stations
+        }
+        member_classes.discard("")
+        if len(member_classes) > 1:
+            not_ready.setdefault(group.label, []).append(
+                "one access class across all member holes (split or reclassify the group)"
+            )
     return {
         "set_id": set_id, "rev": resolved_rev,
         "groups": [g.model_dump() for g in filled],
@@ -4509,7 +4684,7 @@ def get_hole_groups(set_id: str, rev: Optional[int] = None) -> dict:
         "unassigned": plan.unassigned(),
         "billed_class_counts": plan.billed_class_counts,
         "reconcile": plan.reconcile(),
-        "not_ready": plan.not_ready(),
+        "not_ready": not_ready,
         # Whether the spread you said you were sending can reach the bottom of the holes you sent
         # it to. A separate list from `reconcile` on purpose: that one is about counts disagreeing
         # with the bill, this one is about a hole that cannot be drilled at all by a carried-in rig.
@@ -4550,15 +4725,59 @@ def post_hole_group(req: HoleGroupRequest, actor: str = Depends(_actor)) -> dict
     try:
         bill = store.load_bill(conn, req.set_id, req.rev)
         resolved_rev = bill.rev if bill else 0
-        schedule, _meta = store.load_station_schedule(conn, req.set_id)
-        group = boq_groups.summarise(req.group, schedule) if schedule else req.group
-        store.save_hole_group(conn, req.set_id, resolved_rev, req.group_id, group, actor)
+        schedule, meta = store.load_station_schedule(conn, req.set_id)
+        if schedule is None or not schedule.usable():
+            raise HTTPException(
+                status_code=409,
+                detail=("Read and settle the station schedule before recording a production "
+                        "group. The group remains draft evidence until the take-off is confirmed."))
+        group_id = (req.group_id or "").strip()
+        if not group_id:
+            raise HTTPException(status_code=422, detail="A production group needs a group id.")
+        members = list(req.group.stations)
+        if len(members) != len(set(members)):
+            raise HTTPException(
+                status_code=422,
+                detail="A station appears more than once in this group; nothing was written.")
+        known = {row.station for row in schedule.stations}
+        unknown = sorted(set(members) - known)
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=(f"{', '.join(unknown[:6])} are not boreholes in the current confirmed "
+                        "take-off; nothing was written."))
         existing = store.load_station_classes(conn, req.set_id)
+        overlaps = sorted(
+            station for station in members
+            if existing.get(station, {}).get("group_id")
+            and existing[station]["group_id"] != group_id
+        )
+        if overlaps:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"{', '.join(overlaps[:6])} already belong to another production group. "
+                        "Move them out of that group first; one hole cannot be costed twice."))
+        assigned_classes = {
+            existing.get(station, {}).get("access_class", "") for station in members
+        }
+        assigned_classes.discard("")
+        # Mixed classes remain a visible draft while the person reorganises the holes. They are
+        # blocked in pricing readiness below, not refused at save time; otherwise the UI's two-step
+        # move cannot pass through a temporary mixed state without losing the edit.
+        station_class = next(iter(assigned_classes), "") if len(assigned_classes) == 1 else ""
+        group = boq_groups.summarise(
+            req.group.model_copy(update={
+                "group_id": group_id,
+                "access_class": station_class or req.group.access_class,
+            }),
+            schedule,
+        )
+        store.save_hole_group(conn, req.set_id, resolved_rev, group_id, group, actor)
         for station in group.stations:
             store.save_station_class(
                 conn, req.set_id, station,
                 access_class=existing.get(station, {}).get("access_class", ""),
-                group_id=req.group_id, actor=actor)
+                group_id=group_id, actor=actor)
         # A station REMOVED from the group (a move, or an ungroup) must not keep pointing at it.
         # Membership authority is the group's own station list; this secondary link exists for
         # per-station reads, and a stale one would double-count the hole the moment anything
@@ -4566,14 +4785,14 @@ def post_hole_group(req: HoleGroupRequest, actor: str = Depends(_actor)) -> dict
         # which spread works it are two different acts.
         members = set(group.stations)
         for station, row in existing.items():
-            if row.get("group_id") == req.group_id and station not in members:
+            if row.get("group_id") == group_id and station not in members:
                 store.save_station_class(
                     conn, req.set_id, station,
                     access_class=row.get("access_class", ""), group_id="", actor=actor)
         store.touch_set(conn, req.set_id, actor)
     finally:
         conn.close()
-    return {"set_id": req.set_id, "rev": resolved_rev, "group_id": req.group_id,
+    return {"set_id": req.set_id, "rev": resolved_rev, "group_id": group_id,
             "group": group.model_dump(), "ready": group.ready()}
 
 
@@ -4615,7 +4834,7 @@ def post_group_preview(req: GroupPreviewRequest) -> dict:
     group = boq_groups.summarise(req.group, schedule) if schedule else req.group
     group, sources = boq_outputs.apply_to_group(group, book)
     source_dump = {k: v.model_dump() for k, v in sources.items()}
-    missing = group.ready()
+    missing = group.simulation_ready()
     if missing:
         return {"ready": False, "waiting_on": missing, "sources": source_dump}
 
@@ -5384,7 +5603,7 @@ def settle_sweep(set_id: str, rev: Optional[int] = None, actor: str = Depends(_a
     try:
         bill = _bill_or_404(conn, set_id, rev)
         sweep = store.load_sweep(conn, set_id, bill.rev)
-        schedule, _meta = store.load_station_schedule(conn, set_id)
+        schedule, schedule_meta = store.load_station_schedule(conn, set_id)
         classes = store.load_station_classes(conn, set_id)
     finally:
         conn.close()
@@ -5404,6 +5623,16 @@ def settle_sweep(set_id: str, rev: Optional[int] = None, actor: str = Depends(_a
     # to say which class each is. No schedule then means the classes are UNKNOWN, which is a
     # refusal, not a pass.
     if schedule is not None:
+        if not schedule.usable():
+            raise HTTPException(
+                status_code=409,
+                detail=("The station schedule is not usable: settle its unread, empty, duplicate "
+                        "or inconsistent rows before pricing Site access."))
+        if not schedule_meta.get("confirmed_by"):
+            raise HTTPException(
+                status_code=409,
+                detail=("The station schedule has not been confirmed against the drawing. Use "
+                        "Save & confirm on the Site tab before settling the price sweep."))
         unassigned = [s.station for s in schedule.stations
                       if not classes.get(s.station, {}).get("access_class")]
         if unassigned:
@@ -5427,12 +5656,27 @@ def settle_sweep(set_id: str, rev: Optional[int] = None, actor: str = Depends(_a
 
     conn = store.get_conn()
     try:
+        costing = _costing(conn, set_id, bill.rev)
+        priced = costing["priced"]
+        if not priced.sweep_clean:
+            raise HTTPException(
+                status_code=409,
+                detail=("The sweep is routed but has not reached authoritative pricing: "
+                        + "; ".join(priced.sweep_problems or [
+                            f"spread applied {priced.sweep_spread_applied:,.2f} of "
+                            f"{priced.sweep_spread_requested:,.2f}; loadings applied "
+                            f"{priced.sweep_loading_applied:,.2f} of "
+                            f"{priced.sweep_loading_requested:,.2f}"
+                        ])))
         store.touch_set(conn, set_id, actor)
     finally:
         conn.close()
     return {"set_id": set_id, "rev": bill.rev, "settled": True, "by": actor,
             "spread_total": sweep.spread_total(), "loadings": sweep.loadings(),
-            "accepted_risk": sweep.accepted_risk()}
+            "accepted_risk": sweep.accepted_risk(),
+            "pricing_applied": priced.sweep_clean,
+            "spread_applied": priced.sweep_spread_applied,
+            "loading_applied": priced.sweep_loading_applied}
 
 
 # ---------------------------------------------------------------------------
@@ -5451,6 +5695,15 @@ class SubmittedRateRequest(BaseModel):
     rev: Optional[int] = None
     full_ref: str
     rate: Optional[float] = None    # None puts the rounded proposal back
+
+
+class ProgrammeChoiceRequest(BaseModel):
+    set_id: str
+    rev: Optional[int] = None
+    rigs: int = Field(ge=1, le=boq_optimiser.N_MAX)
+    mobilisations: int = Field(ge=0, le=100)
+    work_days_source: Literal["band", "site_groups"] = "band"
+    basis: str = Field(min_length=3, max_length=2000)
 
 
 class ItemBasisRequest(BaseModel):
@@ -5546,6 +5799,18 @@ class ConditionDecisionRequest(BaseModel):
     value: Optional[float] = None
 
 
+def _read_model_path(model: boq_model.CostingModel, path: str) -> float:
+    """Read one editable path using the same strict vocabulary as the writer."""
+    parts = path.split(".")
+    if len(parts) == 2 and parts[0] == "inputs" and parts[1] in model.inputs:
+        return float(model.inputs[parts[1]])
+    if len(parts) == 3 and parts[0] == "spread" and parts[2] in {"rate", "multiplier"}:
+        line = model.spread_index().get(parts[1])
+        if line is not None:
+            return float(getattr(line, parts[2]))
+    raise HTTPException(status_code=422, detail=f"{path!r} is not a path this model can be changed at.")
+
+
 def _apply_model_path(model: boq_model.CostingModel, path: str, value: float) -> str:
     """Write one dotted path into a model IN PLACE. Returns what it used to be, for the record.
 
@@ -5576,16 +5841,182 @@ def _apply_model_path(model: boq_model.CostingModel, path: str, value: float) ->
     raise HTTPException(status_code=422, detail=f"{path!r} is not a path this model can be changed at.")
 
 
+def _model_hash(model: boq_model.CostingModel) -> str:
+    return hashlib.sha256(model.model_dump_json().encode("utf-8")).hexdigest()
+
+
+_PROGRAMME_INPUT_KEYS = (
+    "contract_period_months", "working_days_per_month", "calendar_to_work_day",
+    "gft_ratio", "site_count", "site_team_per_site", "p10_multiplier", "p90_multiplier",
+    "residual_site_factor", "standing_allowance", "hours_per_day", "setup_days_per_hole",
+    "soil_m_per_day", "rock_m_per_day",
+)
+
+
+def _programme_choice_fingerprint(
+    bill: models.ClientBill,
+    programme: boq_programme.Programme,
+    model: boq_model.CostingModel,
+    site_readiness: dict,
+    source: str,
+) -> str:
+    """Fingerprint only evidence that can change execution duration/resource cost.
+
+    A laboratory-rate edit must not invalidate a rig decision. Productivity, contract duration,
+    spread resources, time preliminaries, mobilisation components, BQ quantities and (when used)
+    the confirmed Site-group basis must.
+    """
+    fixed = [
+        row.model_dump() for row in model.basis_rows if row.driver == boq_model.DRIVER_FIXED
+    ]
+    payload = {
+        "bq_rev": bill.rev,
+        "quantities": programme.quantities.model_dump(),
+        "band": programme.band.model_dump() if programme.band is not None else None,
+        "band_work_days": programme.band_work_days,
+        "method_b_days": programme.method_b_days,
+        "inputs": {key: model.value(key) for key in _PROGRAMME_INPUT_KEYS},
+        "spread": [
+            {"key": row.key, "multiplier": row.multiplier, "rate": row.rate,
+             "charge": row.charge, "unit": row.unit}
+            for row in model.spread
+        ],
+        "fixed_bases": fixed,
+        "source": source,
+        "site": (
+            {
+                "site_basis_fingerprint": site_readiness.get("site_basis_fingerprint") or "",
+                "schedule_fingerprint": site_readiness.get("schedule_fingerprint") or "",
+                "production": site_readiness.get("production") or {},
+            }
+            if source == "site_groups" else {}
+        ),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _programme_for_source(
+    band_programme: boq_programme.Programme,
+    model: boq_model.CostingModel,
+    site_readiness: dict,
+    source: str,
+) -> boq_programme.Programme:
+    if source != "site_groups":
+        return band_programme.model_copy(deep=True)
+    production = site_readiness.get("production") or {}
+    return boq_programme.rebase_work_days(
+        band_programme, model, float(production.get("rig_days") or 0.0), "site_groups"
+    )
+
+
+def _resolve_programme_choice(
+    bill: models.ClientBill,
+    band_programme: boq_programme.Programme,
+    model: boq_model.CostingModel,
+    costing_state: dict,
+    site_readiness: dict,
+) -> tuple[boq_programme.Programme, dict]:
+    """Apply a current human choice or a plainly provisional band/floor fallback."""
+    fingerprints = {
+        source: _programme_choice_fingerprint(
+            bill, band_programme, model, site_readiness, source
+        )
+        for source in ("band", "site_groups")
+    }
+    raw = (costing_state.get("mapping") or {}).get("programme_choice")
+    stored = None
+    blockers: list[str] = []
+    if raw:
+        try:
+            stored = boq_programme.ProgrammeChoice.model_validate(raw)
+        except Exception as exc:  # old/hand-edited state is retained for audit but never applied
+            blockers.append(f"the saved programme choice is invalid: {exc}")
+
+    programme = band_programme.model_copy(deep=True)
+    current = False
+    current_fingerprint = fingerprints[stored.work_days_source] if stored else fingerprints["band"]
+    if stored is None:
+        if not blockers:
+            blockers.append(
+                "confirm the rig count, mobilisation count and whether programme days come from "
+                "the BQ productivity band or the checked Site groups"
+            )
+    else:
+        candidate = _programme_for_source(
+            band_programme, model, site_readiness, stored.work_days_source
+        )
+        if not stored.basis.strip():
+            blockers.append("the saved programme choice has no written basis")
+        if stored.work_days_source == "site_groups" and not site_readiness.get("ready"):
+            blockers.append(
+                "the saved Site-group programme choice cannot be used until the current map, "
+                "station schedule, access classes and production groups are complete"
+            )
+        if stored.basis_fingerprint != current_fingerprint:
+            blockers.append(
+                "the saved programme choice belongs to older BQ, productivity, Site or resource "
+                "evidence; compare and confirm it again"
+            )
+        if stored.rigs < max(1, candidate.rigs_required):
+            blockers.append(
+                f"the saved {stored.rigs}-rig choice is below the current floor of "
+                f"{max(1, candidate.rigs_required)}"
+            )
+        option = boq_optimiser.option_for(
+            candidate, model, stored.rigs, stored.mobilisations
+        )
+        if stored.rigs > boq_optimiser.N_MAX:
+            blockers.append(
+                f"the saved {stored.rigs}-rig choice is outside the compared 1–{boq_optimiser.N_MAX} range"
+            )
+        if not option.feasible:
+            blockers.append(option.note or "the saved programme choice does not fit the contract")
+        current = not blockers
+        if current:
+            programme = candidate
+            boq_programme.select_resources(
+                programme, model, stored.rigs, stored.mobilisations
+            )
+
+    if not current:
+        fallback_rigs = max(1, programme.rigs_required)
+        boq_programme.select_resources(programme, model, fallback_rigs, fallback_rigs)
+
+    effective = boq_optimiser.option_for(
+        programme, model, programme.selected_rigs, programme.selected_mobilisations
+    )
+    return programme, {
+        "stored": stored.model_dump() if stored is not None else (raw or None),
+        "current": current,
+        "provisional": not current,
+        "current_fingerprint": current_fingerprint,
+        "fingerprints": fingerprints,
+        "effective": {
+            "work_days_source": programme.work_days_source,
+            "band_work_days": programme.band_work_days,
+            "work_days": programme.work_days,
+            "rigs": programme.selected_rigs,
+            "mobilisations": programme.selected_mobilisations,
+            "duration_work_days": programme.selected_duration_work_days,
+            "duration_calendar_days": programme.selected_duration_calendar_days,
+            "gfts": effective.gfts,
+            "total_option_cost": effective.total_cost,
+        },
+        "blockers": blockers,
+    }
+
+
 def _effective_class(group, classes: dict) -> str:
     """A group's class: stored, or inferred from a single shared station class — the same rule
     ``GET /site/{set_id}/groups`` applies. Blank when the stations disagree or nobody has said."""
-    cls = group.access_class
-    if not cls:
-        assigned = {classes.get(name, {}).get("access_class", "") for name in group.stations}
-        assigned.discard("")
-        if len(assigned) == 1:
-            cls = next(iter(assigned))
-    return cls
+    assigned = {classes.get(name, {}).get("access_class", "") for name in group.stations}
+    assigned.discard("")
+    if len(assigned) == 1:
+        return next(iter(assigned))
+    if len(assigned) > 1:
+        return ""
+    return group.access_class
 
 
 def _access_cost_by_class(groups, classes: dict) -> dict[str, float]:
@@ -5625,6 +6056,64 @@ def _air_lift_total(groups) -> float:
     return sum(group.access_air_cost for group in groups)
 
 
+def _bill_needs_site_takeoff(bill: models.ClientBill) -> bool:
+    """Whether the client's own priced scope contains physical Site/ground-investigation work."""
+    needles = ("borehole", "drill", "trial pit", "rig move", "ground investigation",
+               "soil sample", "rock core", "piezometer", "standpipe")
+    return any(
+        any(word in item.full_description().lower() for word in needles)
+        for item in bill.items if not item.is_parent
+    )
+
+
+def _site_pricing_readiness(conn, set_id: str, bill: models.ClientBill) -> dict:
+    """The exact Site/maps basis allowed to influence money, plus named blockers.
+
+    Maps, drawing reads and AI approach notes remain evidence until a person confirms the station
+    schedule and records access/group decisions against that exact schedule fingerprint. This is
+    the one bridge into pricing: stale or unconfirmed data is visible, never consumed.
+    """
+    schedule, meta = store.load_station_schedule(conn, set_id)
+    blockers: list[str] = []
+    warnings: list[str] = []
+    needs_takeoff = _bill_needs_site_takeoff(bill)
+    if schedule is None:
+        if needs_takeoff:
+            blockers.append(
+                "the BQ contains drilling/Site work but no station schedule has been read from "
+                "the drawings; Site production and access cannot be final-priced")
+        return {
+            "ready": not blockers, "confirmed": False, "usable": False,
+            "schedule_revision": 0, "schedule_fingerprint": "", "blockers": blockers,
+            "site_basis_fingerprint": "", "warnings": warnings,
+            "stale_dependencies": {}, "schedule": None,
+        }
+
+    usable = schedule.usable()
+    confirmed = bool(meta.get("confirmed_by"))
+    if not usable:
+        blockers.append(
+            "the station schedule contains unread, empty, duplicate or inconsistent rows")
+    if not confirmed:
+        blockers.append(
+            "the station schedule is still a proposal; use Save & confirm after checking it "
+            "against the drawing")
+    stale = {k: int(v) for k, v in (meta.get("stale_dependencies") or {}).items() if int(v)}
+    if stale:
+        named = ", ".join(f"{label.replace('_', ' ')}: {count}" for label, count in stale.items())
+        blockers.append(
+            f"Site decisions belong to an earlier take-off revision ({named}); recheck them "
+            "against the current drawing reading")
+    return {
+        "ready": not blockers, "confirmed": confirmed, "usable": usable,
+        "schedule_revision": int(meta.get("schedule_revision") or 0),
+        "schedule_fingerprint": meta.get("schedule_fingerprint") or "",
+        "site_basis_fingerprint": meta.get("site_basis_fingerprint") or "",
+        "confirmed_by": meta.get("confirmed_by") or "", "blockers": blockers,
+        "warnings": warnings, "stale_dependencies": stale, "schedule": schedule,
+    }
+
+
 def _class_b_platform_total(groups, classes: dict) -> float:
     """Back-compatible view: the PLATFORM money the Class B rig-move basis carries. Kept because
     the checks surface and the conservation netting both read exactly this figure, and portage is
@@ -5643,10 +6132,12 @@ def _costing(conn, set_id: str, rev: Optional[int],
     person accepted would not be the number they got.
     """
     bill = _bill_or_404(conn, set_id, rev)
+    site_readiness = _site_pricing_readiness(conn, set_id, bill)
     library = store.load_library_model(conn)
     own = store.load_set_model(conn, set_id)
     model = model_override or boq_model.effective(library, own)
     state = store.load_costing_state(conn, set_id, bill.rev)
+    sweep = store.load_sweep(conn, set_id, bill.rev)
 
     mapping = boq_costing.propose_quantities(bill)
     for role, confirmed in (state["mapping"].get("quantities") or {}).items():
@@ -5670,8 +6161,7 @@ def _costing(conn, set_id: str, rev: Optional[int],
             entry.why = "confirmed by hand"
 
     quantities = mapping.quantities()
-    programme = boq_programme.derive(quantities, model)
-    spread = boq_buildup.build_spread(programme, model)
+    band_programme = boq_programme.derive(quantities, model)
     # THE PER-CLASS RIG-MOVE WIRING (plan Phase 3). `active_keys` is what the items actually
     # claim after overrides; pointing 2.2a/2.2b at the derived class variants (the one-click act
     # on the Costing screen) is what switches the split on. The counts are the BILL's own 80/11
@@ -5680,15 +6170,119 @@ def _costing(conn, set_id: str, rev: Optional[int],
     active_keys = {entry.basis_key for entry in item_mappings if entry.basis_key}
     _criteria, class_refs = store.load_site_criteria(conn, set_id)
     class_counts = {k: float(v) for k, v in _billed_class_counts(bill, class_refs).items()}
-    hole_groups = store.load_hole_groups(conn, set_id, bill.rev)
-    station_classes = store.load_station_classes(conn, set_id)
+    # Only decisions tied to a confirmed, usable current drawing take-off may move money. Draft
+    # and stale groups remain in the database for audit, but are deliberately absent here.
+    basis_is_current = bool(site_readiness["confirmed"] and site_readiness["usable"]
+                            and not site_readiness["stale_dependencies"])
+    hole_groups = store.load_hole_groups(conn, set_id, bill.rev) if basis_is_current else []
+    station_classes = store.load_station_classes(conn, set_id) if basis_is_current else {}
+
+    # A confirmed schedule is the measured population; every production/access decision must cover
+    # that population exactly once before it can influence a final rate.  The Groups screen already
+    # computes these checks for display.  Repeating the same model object here makes them a pricing
+    # gate as well, so an empty or half-complete Site tab cannot look like a completed estimate.
+    schedule = site_readiness.get("schedule")
+    if basis_is_current and schedule is not None and _bill_needs_site_takeoff(bill):
+        stations = {row.station for row in schedule.stations}
+        unclassed = sorted(stations - {
+            name for name, row in station_classes.items() if row.get("access_class")
+        })
+        if unclassed:
+            site_readiness["blockers"].append(
+                f"{len(unclassed)} borehole(s) have no access class: "
+                f"{', '.join(unclassed[:6])}{'…' if len(unclassed) > 6 else ''}")
+
+        grouped = [station for group in hole_groups for station in group.stations]
+        unknown = sorted(set(grouped) - stations)
+        overlaps = sorted({name for name in grouped if grouped.count(name) > 1})
+        ungrouped = sorted(stations - set(grouped))
+        if unknown:
+            site_readiness["blockers"].append(
+                f"production groups contain stations outside the current take-off: "
+                f"{', '.join(unknown[:6])}")
+        if overlaps:
+            site_readiness["blockers"].append(
+                f"{len(overlaps)} borehole(s) occur in more than one production group: "
+                f"{', '.join(overlaps[:6])}")
+        if ungrouped:
+            site_readiness["blockers"].append(
+                f"{len(ungrouped)} borehole(s) are not assigned to a production group: "
+                f"{', '.join(ungrouped[:6])}{'…' if len(ungrouped) > 6 else ''}")
+
+        _criteria, check_refs = store.load_site_criteria(conn, set_id)
+        filled_groups = [boq_groups.summarise(group, schedule) for group in hole_groups]
+        for group in filled_groups:
+            member_classes = {
+                station_classes.get(name, {}).get("access_class", "")
+                for name in group.stations
+            }
+            member_classes.discard("")
+            if len(member_classes) > 1:
+                site_readiness["blockers"].append(
+                    f"production group {group.label!r} mixes access classes "
+                    f"{', '.join(sorted(member_classes))}; split or reclassify it before pricing")
+        plan = boq_groups.GroupPlan(
+            groups=filled_groups,
+            billed_class_counts=_billed_class_counts(bill, check_refs),
+            total_holes=len(schedule.stations),
+        )
+        for label, missing in plan.not_ready().items():
+            site_readiness["blockers"].append(
+                f"production group {label!r} still needs {', '.join(missing)}")
+        site_readiness["blockers"].extend(plan.reconcile())
+        site_readiness["blockers"].extend(
+            plan.reach(model.value("portable_rig_max_depth_m", 0.0)))
+        site_readiness["production"] = {
+            "groups": len(filled_groups),
+            "stations": len(stations),
+            "work_days": round(sum(group.duration().total_days for group in filled_groups), 3),
+            "rig_days": round(sum(group.duration().total_days * max(1, group.rigs)
+                                  for group in filled_groups), 3),
+        }
     access_by_class = _access_cost_by_class(hole_groups, station_classes)
     platform_b = access_by_class.get("B", boq_buildup.AccessCost()).platform
+    variant_keys = {
+        variant.site_class: variant.key
+        for basis in model.basis_rows
+        for variant in boq_buildup.class_variants(basis)
+    }
+    for site_class, access in access_by_class.items():
+        if access.total and variant_keys.get(site_class) not in active_keys:
+            site_readiness["blockers"].append(
+                f"{access.total:,.2f} of Class {site_class} platform/portage cost is recorded on "
+                "Site groups but the matching per-class rig-move basis is not active")
+    air_lift_total = _air_lift_total(hole_groups)
+    if air_lift_total:
+        air_words = ("air", "helicopter", "lift")
+        air_costs = [
+            cost for cost in sweep.costs
+            if any(word in f"{cost.key} {cost.label} {cost.source}".lower() for word in air_words)
+        ]
+        decided_air = sum(
+            float(cost.amount or 0.0) for cost in air_costs
+            if cost.route in {
+                boq_unbilled.ROUTE_LOAD,
+                boq_unbilled.ROUTE_SPREAD,
+                boq_unbilled.ROUTE_ACCEPT,
+            }
+        )
+        if abs(decided_air - air_lift_total) > 0.01:
+            site_readiness["blockers"].append(
+                f"{air_lift_total:,.2f} of air-lift access cost has no BQ item, but only "
+                f"{decided_air:,.2f} is explicitly loaded, spread or accepted in the unbilled-cost "
+                "sweep. Name the Site air/helicopter cost and route its exact current amount")
+    site_readiness["ready"] = not site_readiness["blockers"]
+    programme, programme_choice = _resolve_programme_choice(
+        bill, band_programme, model, state, site_readiness
+    )
+    spread = boq_buildup.build_spread(programme, model)
     buildup = boq_buildup.build(programme, model, spread, active_keys=active_keys,
                                 class_counts=class_counts,
                                 access_cost_by_class=access_by_class)
-    priced = boq_costing.price(bill, model, programme, buildup, item_mappings,
-                               submitted=state["submitted"])
+    priced = boq_costing.price(
+        bill, model, programme, buildup, item_mappings,
+        submitted=state["submitted"], sweep=sweep,
+    )
 
     billed_standing = None
     for item in bill.items:
@@ -5707,10 +6301,13 @@ def _costing(conn, set_id: str, rev: Optional[int],
     return {
         "bill": bill, "library": library, "own": own, "model": model, "state": state,
         "mapping": mapping, "item_mappings": item_mappings, "programme": programme,
+        "band_programme": band_programme, "programme_choice": programme_choice,
         "spread": spread, "buildup": buildup, "priced": priced, "register": register,
         "billed_standing_hours": billed_standing, "conservation": balance,
         "class_refs": class_refs, "class_counts": class_counts,
         "platform_cost_b": platform_b,
+        "air_lift_total": air_lift_total, "site_readiness": site_readiness,
+        "sweep": sweep,
     }
 
 
@@ -5870,6 +6467,7 @@ def post_what_if_apply(req: WhatIfApplyRequest, actor: str = Depends(_actor)) ->
         # Copy-on-write, exactly as every other model edit on a tender: the library's model is
         # never touched, and this tender gets its own.
         own = model.model_copy(deep=True)
+        before_value = _read_model_path(own, req.path)
         was = _apply_model_path(own, req.path, float(req.value))
         store.save_set_model(conn, req.set_id, own, actor=actor)
 
@@ -5884,7 +6482,9 @@ def post_what_if_apply(req: WhatIfApplyRequest, actor: str = Depends(_actor)) ->
             conn, req.set_id, condition_id, path=req.path, value=float(req.value),
             basis=basis or f"{req.path}: {was} → {req.value:g}", source="what-if")
         store.decide_condition(conn, req.set_id, condition_id, status="confirmed",
-                               actor=actor, applied_value=float(req.value))
+                               actor=actor, applied_value=float(req.value),
+                               applied_path=req.path, before_value=before_value,
+                               applied_model_hash=_model_hash(own))
         store.touch_set(conn, req.set_id, actor)
 
         after = _costing(conn, req.set_id, bill.rev)
@@ -6004,6 +6604,20 @@ def get_costing(set_id: str, rev: Optional[int] = None) -> dict:
 
     programme, register = parts["programme"], parts["register"]
     standing = boq_programme.against_the_bill(programme, parts["billed_standing_hours"])
+    source_options: dict[str, dict] = {}
+    for source in ("band", "site_groups"):
+        if source == "site_groups" and not (parts["site_readiness"].get("production") or {}).get("rig_days"):
+            continue
+        candidate = _programme_for_source(
+            parts["band_programme"], parts["model"], parts["site_readiness"], source
+        )
+        source_options[source] = {
+            "programme": candidate.model_dump(),
+            "optimiser": boq_optimiser.optimise(candidate, parts["model"]).model_dump(),
+            "available_for_confirmation": (
+                source == "band" or bool(parts["site_readiness"].get("ready"))
+            ),
+        }
     return {
         "set_id": set_id, "rev": parts["bill"].rev,
         "model": parts["model"].model_dump(),
@@ -6023,6 +6637,8 @@ def get_costing(set_id: str, rev: Optional[int] = None) -> dict:
         # consequence of the same programme and model the rest of this payload shows; the
         # confirmed count stays the estimator's (the register's rig row is theirs to verdict).
         "optimiser": boq_optimiser.optimise(programme, parts["model"]).model_dump(),
+        "programme_choice": parts["programme_choice"],
+        "programme_sources": source_options,
         "buildup": parts["buildup"].model_dump(),
         "priced": parts["priced"].model_dump(),
         # The per-class rig-move wiring, for the screen's one-click switch: which bill items carry
@@ -6031,6 +6647,10 @@ def get_costing(set_id: str, rev: Optional[int] = None) -> dict:
         "class_refs": parts["class_refs"],
         "class_counts": parts["class_counts"],
         "platform_cost_b": parts["platform_cost_b"],
+        "air_lift_total": parts["air_lift_total"],
+        "site_readiness": {
+            key: value for key, value in parts["site_readiness"].items() if key != "schedule"
+        },
         # THE CONSERVATION CHECK. `priced.total` is a number; this says whether it is the cost of
         # the work. A basis nothing claims is cost given away (GP ¶6); a basis whose claimants do
         # not sum to its divisor is cost recovered twice. Reported beside the total, never applied
@@ -6058,6 +6678,103 @@ def get_costing(set_id: str, rev: Optional[int] = None) -> dict:
             "outstanding": len(register.outstanding()),
         },
         **_model_declarations(parts["model"]),
+    }
+
+
+@router.post("/costing/programme-choice")
+def post_programme_choice(req: ProgrammeChoiceRequest,
+                          actor: str = Depends(_actor)) -> dict:
+    """Confirm the execution programme a person chose after comparing the evidence."""
+    if not actor:
+        raise HTTPException(
+            status_code=422,
+            detail="Choose your team profile before confirming the execution programme.",
+        )
+    conn = store.get_conn()
+    try:
+        bill = _bill_or_404(conn, req.set_id, req.rev)
+        parts = _costing(conn, req.set_id, bill.rev)
+        site = parts["site_readiness"]
+        if req.work_days_source == "site_groups":
+            production = site.get("production") or {}
+            if not site.get("ready") or float(production.get("rig_days") or 0.0) <= 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail=("Site groups cannot drive the programme yet. Confirm the current "
+                            "drawing schedule, classify every station, complete every production "
+                            "group and settle its access decisions first."),
+                )
+        candidate = _programme_for_source(
+            parts["band_programme"], parts["model"], site, req.work_days_source
+        )
+        floor = max(1, candidate.rigs_required)
+        if req.rigs < floor:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{req.rigs} rig(s) do not fit; the current programme floor is {floor}.",
+            )
+        option = boq_optimiser.option_for(
+            candidate, parts["model"], req.rigs, req.mobilisations
+        )
+        if not option.feasible:
+            raise HTTPException(status_code=422, detail=option.note or "the choice does not fit")
+        basis = req.basis.strip()
+        if not basis:
+            raise HTTPException(status_code=422, detail="Record why this programme was chosen.")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        choice = boq_programme.ProgrammeChoice(
+            rigs=req.rigs,
+            mobilisations=req.mobilisations,
+            work_days_source=req.work_days_source,
+            basis=basis,
+            basis_fingerprint=parts["programme_choice"]["fingerprints"][req.work_days_source],
+            site_basis_fingerprint=(site.get("site_basis_fingerprint") or ""
+                                    if req.work_days_source == "site_groups" else ""),
+            confirmed_by=actor,
+            confirmed_at=now,
+        )
+        state = parts["state"]
+        store.save_costing_state(
+            conn, req.set_id, bill.rev,
+            mapping={**state["mapping"], "programme_choice": choice.model_dump()},
+            actor=actor,
+        )
+        store.touch_set(conn, req.set_id, actor)
+        fresh = _costing(conn, req.set_id, bill.rev)
+    finally:
+        conn.close()
+    return {
+        "set_id": req.set_id,
+        "rev": bill.rev,
+        "programme": fresh["programme"].model_dump(),
+        "programme_choice": fresh["programme_choice"],
+        "optimiser": boq_optimiser.optimise(fresh["programme"], fresh["model"]).model_dump(),
+        "priced_total": fresh["priced"].total,
+    }
+
+
+@router.delete("/costing/{set_id}/programme-choice")
+def delete_programme_choice(set_id: str, rev: Optional[int] = None,
+                            actor: str = Depends(_actor)) -> dict:
+    """Clear the confirmation and return to the visibly provisional band/floor fallback."""
+    conn = store.get_conn()
+    try:
+        bill = _bill_or_404(conn, set_id, rev)
+        state = store.load_costing_state(conn, set_id, bill.rev)
+        store.save_costing_state(
+            conn, set_id, bill.rev,
+            mapping={**state["mapping"], "programme_choice": None},
+            actor=actor,
+        )
+        store.touch_set(conn, set_id, actor)
+        fresh = _costing(conn, set_id, bill.rev)
+    finally:
+        conn.close()
+    return {
+        "set_id": set_id,
+        "rev": bill.rev,
+        "programme_choice": fresh["programme_choice"],
+        "note": "The programme is provisional again; no confirmed choice was deleted from history.",
     }
 
 
@@ -6306,6 +7023,8 @@ def post_condition_decision(req: ConditionDecisionRequest, actor: str = Depends(
             raise HTTPException(status_code=404,
                                 detail=f"No condition {req.condition_id!r} on this tender.")
         applied: Optional[float] = None
+        reverted = False
+        revert_note = ""
         if req.status == "confirmed":
             path = condition["proposed_path"]
             value = req.value if req.value is not None else condition["proposed_value"]
@@ -6318,34 +7037,76 @@ def post_condition_decision(req: ConditionDecisionRequest, actor: str = Depends(
             bill = _bill_or_404(conn, req.set_id, None)
             parts = _costing(conn, req.set_id, bill.rev)
             model = parts["model"].model_copy(deep=True)
+            before_value = _read_model_path(model, path)
             _apply_model_path(model, path, float(value))
             store.save_set_model(conn, req.set_id, model, actor=actor)
             applied = float(value)
-        store.decide_condition(conn, req.set_id, req.condition_id, status=req.status,
-                               actor=actor, applied_value=applied)
+            store.decide_condition(
+                conn, req.set_id, req.condition_id, status=req.status, actor=actor,
+                applied_value=applied, applied_path=path, before_value=before_value,
+                applied_model_hash=_model_hash(model),
+            )
+        else:
+            # Undo/reject is a compare-and-swap. Restore only when the model still contains the
+            # value THIS condition wrote; otherwise a later deliberate edit would be destroyed.
+            if condition.get("status") == "confirmed" and condition.get("applied_value") is not None:
+                path = condition.get("applied_path") or condition.get("proposed_path") or ""
+                before_value = condition.get("before_value")
+                if not path or before_value is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=("This confirmation predates safe undo and has no recorded before "
+                                "value. Change the model input deliberately, then reject the "
+                                "condition; nothing was silently reverted."),
+                    )
+                model = boq_model.effective(
+                    store.load_library_model(conn), store.load_set_model(conn, req.set_id)
+                ).model_copy(deep=True)
+                current = _read_model_path(model, path)
+                expected = float(condition["applied_value"])
+                if not math.isclose(current, expected, rel_tol=0.0, abs_tol=1e-9):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(f"Cannot undo this condition automatically: {path} is now "
+                                f"{current:g}, but this condition wrote {expected:g}. A later edit "
+                                "has changed the same input. Resolve that conflict on the Costing "
+                                "model; nothing was overwritten."),
+                    )
+                _apply_model_path(model, path, float(before_value))
+                store.save_set_model(conn, req.set_id, model, actor=actor)
+                reverted = True
+                revert_note = f"restored {path} from {expected:g} to {float(before_value):g}"
+            store.decide_condition(
+                conn, req.set_id, req.condition_id, status=req.status, actor=actor,
+                reverted=reverted, revert_note=revert_note,
+            )
         store.touch_set(conn, req.set_id, actor)
         fresh = store.load_condition(conn, req.set_id, req.condition_id)
     finally:
         conn.close()
-    return {"set_id": req.set_id, "condition": fresh, "applied": applied, "by": actor}
+    return {"set_id": req.set_id, "condition": fresh, "applied": applied,
+            "reverted": reverted, "revert_note": revert_note, "by": actor}
 
 
 @router.delete("/costing/{set_id}/conditions/{condition_id}")
 def delete_condition_row(set_id: str, condition_id: str, actor: str = Depends(_actor)) -> dict:
-    """Remove a condition. It does NOT unwind a confirmed mapping — that number is now the model's,
-    and silently reverting it would be an edit nobody made. Change it on the register instead."""
+    """Remove an unapplied condition. Applied conditions must be safely undone first."""
     conn = store.get_conn()
     try:
         existing = store.load_condition(conn, set_id, condition_id)
+        if existing and existing.get("status") == "confirmed":
+            raise HTTPException(
+                status_code=409,
+                detail=("Undo this confirmed condition first. Undo safely restores its recorded "
+                        "before value only if no later edit changed the same model input; the audit "
+                        "row is not deleted while its change is still in force."),
+            )
         store.delete_condition(conn, set_id, condition_id)
         store.touch_set(conn, set_id, actor)
     finally:
         conn.close()
-    applied = bool(existing and existing.get("applied_value") is not None)
     return {"set_id": set_id, "condition_id": condition_id, "deleted": True,
-            "note": ("The condition is gone. The model value it set is NOT reverted — it is the "
-                     "model's number now, and undoing it silently would be an edit nobody made."
-                     if applied else "The condition is gone. It had written nothing.")}
+            "note": "The condition is gone. No confirmed model change was in force."}
 
 
 def _costing_or_library(conn, set_id: str) -> dict:

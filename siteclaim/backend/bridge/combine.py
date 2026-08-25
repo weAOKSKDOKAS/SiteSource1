@@ -124,7 +124,23 @@ def compose(set_id: str, *, priced_rows: list[dict], units: list[dict],
                                          items=len(refs), displaced_estimate=displaced,
                                          note="no award recorded — a gap, not a zero"))
             continue
-        if record["total"] is None:
+        if record.get("current") is False:
+            result.gaps.append(
+                f"sublet package {key!r} has a stale/unverified award for "
+                f"{record['firm_name'] or record['firm_id']} — not counted. "
+                f"{record.get('stale_reason') or 'Re-award it from the current comparison.'}")
+            result.lines.append(SideLine(
+                package_key=key, side="sublet", amount=None, items=len(refs),
+                firm_name=record["firm_name"] or record["firm_id"],
+                displaced_estimate=displaced, note="stale award — excluded"))
+            continue
+        # Common-scope NORMALISED totals contain peer-valued gaps and are ranking evidence, not
+        # money to submit.  The evaluated control total uses this firm's actual rates over the
+        # client's quantities.  The item-level final BQ is the authority; this older aggregate
+        # view uses evaluated_total only as an advisory control.
+        award_amount = (record.get("evaluated_total")
+                        if record.get("evaluated_total") is not None else record.get("total"))
+        if award_amount is None:
             result.gaps.append(
                 f"sublet package {key!r} is awarded to "
                 f"{record['firm_name'] or record['firm_id']} with no total recorded — the award "
@@ -136,11 +152,11 @@ def compose(set_id: str, *, priced_rows: list[dict], units: list[dict],
                                          note="award has no levelled total"))
             continue
         sublet_priced = True
-        sublet_sum += record["total"]
+        sublet_sum += award_amount
         if displaced is not None:
             result.displaced_estimate_total += displaced
         result.lines.append(SideLine(
-            package_key=key, side="sublet", amount=record["total"], items=len(refs),
+            package_key=key, side="sublet", amount=award_amount, items=len(refs),
             firm_name=record["firm_name"] or record["firm_id"], displaced_estimate=displaced))
 
     # Self-perform: the priced bill, MINUS the items the sublet packages carry. Exclusion by
@@ -161,15 +177,33 @@ def compose(set_id: str, *, priced_rows: list[dict], units: list[dict],
         if amount is not None and self_sum is not None:
             self_sum += amount
 
-    routed_refs = {r for refs in items_of.values() for r in refs}
+    # Only a package with a HUMAN decision has been routed.  The split itself is merely a set of
+    # candidate units.  Treating every split ref as routed made an untouched split disappear from
+    # the total: there were no self-perform decision rows to add, while this set excluded every
+    # row from the unrouted/default-self-perform bucket.  A priced HK$100 bill therefore reported
+    # HK$0 with no gap.  Undecided units stay in the default-self-perform side below (and are named
+    # as undecided when at least one route has been confirmed).
+    decided_packages = set(sublet_packages) | set(self_perform_packages)
+    routed_refs = {
+        ref
+        for key, refs in items_of.items()
+        if key in decided_packages
+        for ref in refs
+    }
     unrouted = [ref for ref, amount in amounts.items()
                 if ref not in routed_refs and amount is not None]
     result.unrouted_items = len(unrouted)
     result.unrouted_amount = _sum_known(amounts, unrouted) if unrouted else 0.0
     if result.routed and unrouted:
+        undecided = [
+            key for key, refs in items_of.items()
+            if key not in decided_packages and any(ref in unrouted for ref in refs)
+        ]
         result.notes.append(
-            f"{len(unrouted)} priced item(s) sit in no routed package — counted on the "
-            f"self-perform side by default, because unrouted work is work we do")
+            f"{len(unrouted)} priced item(s) sit in no routed package or are not covered by a "
+            "confirmed route"
+            + (f" ({', '.join(sorted(undecided))})" if undecided else "")
+            + " — counted on the self-perform side by default until every package is decided")
 
     result.self_perform_total = (self_sum or 0.0) + (result.unrouted_amount or 0.0)
     # None when sublet packages exist and not one is priced — a column of pure gaps must not

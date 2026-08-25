@@ -273,8 +273,9 @@ class TestTheSweep:
 
 class TestTheSweepIsWhereSitesMissingGateLands:
     def test_an_unclassed_hole_refuses_the_settle(self, client, priced):
-        client.post(f"{BASE}/site/schedule", json={
+        client.post(f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"}, json={
             "set_id": SET,
+            "confirm": True,
             "schedule": {"set_id": SET, "stations": [
                 {"station": "CE19-ABH01", "soil_m": 30.0, "length_m": 30.0}]},
         })
@@ -284,8 +285,9 @@ class TestTheSweepIsWhereSitesMissingGateLands:
         assert "has not been priced" in response.json()["detail"]
 
     def test_classing_it_lets_the_settle_through(self, client, priced):
-        client.post(f"{BASE}/site/schedule", json={
+        client.post(f"{BASE}/site/schedule", headers={"X-CBOQ-Actor": "SW"}, json={
             "set_id": SET,
+            "confirm": True,
             "schedule": {"set_id": SET, "stations": [
                 {"station": "CE19-ABH01", "soil_m": 30.0, "length_m": 30.0}]},
         })

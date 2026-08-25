@@ -21,6 +21,7 @@ from client_boq.models import (
     STATUS_UNRESOLVED,
     CashflowSection,
     ContextSummary,
+    Criterion,
     DepartureItem,
     DepartureRegister,
     DepartureSet,
@@ -38,6 +39,7 @@ def assemble_register(
     program_items: Optional[list[DepartureItem]] = None,
     cashflow: Optional[CashflowSection] = None,
     cashflow_items: Optional[list[DepartureItem]] = None,
+    criteria_snapshot: Optional[list[Criterion]] = None,
 ) -> DepartureRegister:
     """Assemble the one register from all review findings (verdicts left as the stages set them)."""
     criteria_actionable = [d for d in departures.departures if d.status != STATUS_UNRESOLVED]
@@ -61,5 +63,6 @@ def assemble_register(
         items=ordered,
         aligned=list(departures.aligned),
         cashflow=cashflow,
+        criteria_snapshot=list(criteria_snapshot or []),
         approved=False,
     )

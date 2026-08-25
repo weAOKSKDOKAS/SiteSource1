@@ -15,6 +15,7 @@ lazily on first use via ``models.init_tables``.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 from pathlib import Path
@@ -187,10 +188,8 @@ def list_sets(conn: sqlite3.Connection, include_archived: bool = False) -> list[
     """Every document set, newest first, with its part count, gate states, desk metadata and
     the counts the home screen's cards and filters need.
 
-    One query for the whole list: a dashboard needs to show where each tender has got to, and
-    N+1 gate lookups for that is wasteful. The register-derived counts are computed here rather
-    than client-side because the register blob only exists server-side — and the 'blocked'
-    boolean must agree with what the gates refuse, which only this layer knows.
+    The main rows arrive in one query. Review approval is then checked against each tender's current
+    basis hash; a raw ``approved=1`` is not enough after an addendum or criteria edit.
 
     Archived tenders leave the shelf by default (the shelf is only what still needs work) but
     stay reachable with ``include_archived=True`` — a lost tender's register is the best
@@ -260,7 +259,7 @@ def list_sets(conn: sqlite3.Connection, include_archived: bool = False) -> list[
             "tier": row["tier"],
             "gates": {
                 "manifest": bool(row["manifest_approved"]),
-                "review": bool(row["review_approved"]),
+                "review": review_is_approved(conn, row["set_id"]),
                 "scope": bool(row["scope_approved"]),
             },
             "price": price,
@@ -370,7 +369,9 @@ def upsert_set_meta(conn: sqlite3.Connection, set_id: str, **fields) -> dict:
     return merged
 
 
-def touch_set(conn: sqlite3.Connection, set_id: str, actor: str) -> None:
+def touch_set(
+    conn: sqlite3.Connection, set_id: str, actor: str, *, commit: bool = True,
+) -> None:
     """Stamp who last worked this tender and when — the desk card's footer. Cheap by design
     (called from every mutating route); an empty actor still moves the clock, because the work
     happened even if nobody said who they were."""
@@ -386,7 +387,8 @@ def touch_set(conn: sqlite3.Connection, set_id: str, actor: str) -> None:
         """,
         (set_id, actor, now),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -706,16 +708,93 @@ def load_item_assumptions(conn: sqlite3.Connection, set_id: str, rev: int) -> di
 # does not: where the holes are, what the specification says about them, which of them a rig can
 # reach, and which of them drill alike.
 # ---------------------------------------------------------------------------
-def load_station_coords(conn: sqlite3.Connection, set_id: str) -> dict[str, dict]:
-    """Every coordinate a person has corrected on this tender, keyed by station."""
+def _schedule_fingerprint(schedule_json: str, source_sheet: str = "") -> str:
+    """Stable identity for the exact drawing take-off and its named source."""
+    payload = json.dumps(
+        {"schedule": json.loads(schedule_json or "{}"), "source_sheet": source_sheet or ""},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def current_schedule_fingerprint(conn: sqlite3.Connection, set_id: str) -> str:
+    row = conn.execute(
+        "SELECT schedule_fingerprint, schedule_json, source_sheet "
+        "FROM client_boq_station_schedules WHERE set_id = ?", (set_id,),
+    ).fetchone()
+    if row is None or not row["schedule_json"] or row["schedule_json"] == "{}":
+        return ""
+    return row["schedule_fingerprint"] or _schedule_fingerprint(
+        row["schedule_json"], row["source_sheet"] or "")
+
+
+def current_site_basis_fingerprint(conn: sqlite3.Connection, set_id: str) -> str:
+    """Identity of the actual map basis a Site decision was made against.
+
+    The raw schedule fingerprint deliberately does not change when a human corrects a coordinate:
+    the drawing reading and the correction are separate audit facts.  Access classes and hole
+    groups, however, depend on the corrected position.  Their identity therefore combines the raw
+    take-off with the active corrections.  Moving or restoring a hole makes earlier access/group
+    decisions stale instead of silently applying them to a different place.
+    """
+    raw = current_schedule_fingerprint(conn, set_id)
+    if not raw:
+        return ""
     rows = conn.execute(
         """
-        SELECT station, easting, northing, was_easting, was_northing, note, moved_by, moved_at
-        FROM client_boq_station_coords WHERE set_id = ?
+        SELECT station, easting, northing
+        FROM client_boq_station_coords
+        WHERE set_id = ? AND schedule_fingerprint = ?
+        ORDER BY station
         """,
-        (set_id,),
+        (set_id, raw),
+    ).fetchall()
+    if not rows:
+        return raw
+    payload = {
+        "schedule_fingerprint": raw,
+        "coordinate_corrections": [
+            {"station": row["station"], "easting": row["easting"],
+             "northing": row["northing"]}
+            for row in rows
+        ],
+    }
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def load_station_coords(conn: sqlite3.Connection, set_id: str) -> dict[str, dict]:
+    """Current coordinate corrections, keyed by station. Old take-off decisions stay stale."""
+    fingerprint = current_schedule_fingerprint(conn, set_id)
+    rows = conn.execute(
+        """
+        SELECT station, easting, northing, was_easting, was_northing, note, moved_by, moved_at,
+               schedule_fingerprint
+        FROM client_boq_station_coords
+        WHERE set_id = ? AND schedule_fingerprint = ?
+        """,
+        (set_id, fingerprint),
     ).fetchall()
     return {row["station"]: dict(row) for row in rows}
+
+
+def stale_station_dependency_counts(conn: sqlite3.Connection, set_id: str) -> dict[str, int]:
+    """Dependent Site decisions made against another take-off revision, never silently reused."""
+    raw_fingerprint = current_schedule_fingerprint(conn, set_id)
+    site_fingerprint = current_site_basis_fingerprint(conn, set_id)
+    tables = {
+        "coordinate_corrections": ("client_boq_station_coords", raw_fingerprint),
+        "access_classes": ("client_boq_station_classes", site_fingerprint),
+        "hole_groups": ("client_boq_hole_groups", site_fingerprint),
+    }
+    counts: dict[str, int] = {}
+    for label, (table, fingerprint) in tables.items():
+        row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM {table} WHERE set_id = ? AND schedule_fingerprint <> ?",
+            (set_id, fingerprint),
+        ).fetchone()
+        counts[label] = int(row["n"] or 0)
+    return counts
 
 
 def save_station_coords(conn: sqlite3.Connection, set_id: str, station: str, *,
@@ -729,14 +808,17 @@ def save_station_coords(conn: sqlite3.Connection, set_id: str, station: str, *,
     conn.execute(
         """
         INSERT INTO client_boq_station_coords
-            (set_id, station, easting, northing, was_easting, was_northing, note, moved_by, moved_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (set_id, station, easting, northing, was_easting, was_northing, note, moved_by, moved_at,
+             schedule_fingerprint)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(set_id, station) DO UPDATE SET
             easting = excluded.easting, northing = excluded.northing,
             was_easting = excluded.was_easting, was_northing = excluded.was_northing,
-            note = excluded.note, moved_by = excluded.moved_by, moved_at = excluded.moved_at
+            note = excluded.note, moved_by = excluded.moved_by, moved_at = excluded.moved_at,
+            schedule_fingerprint = excluded.schedule_fingerprint
         """,
-        (set_id, station, easting, northing, was_easting, was_northing, note, actor, now),
+        (set_id, station, easting, northing, was_easting, was_northing, note, actor, now,
+         current_schedule_fingerprint(conn, set_id)),
     )
     conn.commit()
 
@@ -767,14 +849,16 @@ def load_station_schedule(conn: sqlite3.Connection, set_id: str) -> tuple[Option
     from client_boq.boq.schedule import StationSchedule
     row = conn.execute(
         """
-        SELECT schedule_json, source_sheet, confirmed_by, confirmed_at, updated_by, updated_at
+        SELECT schedule_json, source_sheet, schedule_fingerprint, schedule_revision,
+               confirmed_by, confirmed_at, updated_by, updated_at
         FROM client_boq_station_schedules WHERE set_id = ?
         """,
         (set_id,),
     ).fetchone()
     if row is None or not row["schedule_json"] or row["schedule_json"] == "{}":
         return None, {"confirmed_by": "", "confirmed_at": None, "source_sheet": "",
-                      "corrections": {}}
+                      "schedule_fingerprint": "", "schedule_revision": 0,
+                      "corrections": {}, "stale_dependencies": {}}
     schedule = StationSchedule.model_validate_json(row["schedule_json"])
     corrections = load_station_coords(conn, set_id)
     if corrections:
@@ -792,9 +876,14 @@ def load_station_schedule(conn: sqlite3.Connection, set_id: str) -> tuple[Option
         "confirmed_by": row["confirmed_by"],
         "confirmed_at": row["confirmed_at"],
         "source_sheet": row["source_sheet"],
+        "schedule_fingerprint": (row["schedule_fingerprint"] or
+                                 _schedule_fingerprint(row["schedule_json"], row["source_sheet"])),
+        "site_basis_fingerprint": current_site_basis_fingerprint(conn, set_id),
+        "schedule_revision": int(row["schedule_revision"] or 0),
         "updated_by": row["updated_by"],
         "updated_at": row["updated_at"],
         "corrections": corrections,
+        "stale_dependencies": stale_station_dependency_counts(conn, set_id),
     }
 
 
@@ -816,9 +905,10 @@ def save_station_schedule(conn: sqlite3.Connection, set_id: str, schedule: "Stat
     point of the endpoint — restoring it would make the schedule editor unable to move a hole.
     """
     from datetime import datetime, timezone
+    canonical = schedule.model_copy(deep=True)
     corrections = load_station_coords(conn, set_id)
     if corrections:
-        rows = list(schedule.stations) + list(schedule.trial_pits)
+        rows = list(canonical.stations) + list(canonical.trial_pits)
         for row in rows:
             fix = corrections.get(row.station)
             if fix is None:
@@ -826,17 +916,38 @@ def save_station_schedule(conn: sqlite3.Connection, set_id: str, schedule: "Stat
             if row.easting == fix["easting"] and row.northing == fix["northing"]:
                 row.easting, row.northing = fix["was_easting"], fix["was_northing"]
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    resolved_source = source_sheet or canonical.source_sheet
+    canonical = canonical.model_copy(update={
+        "set_id": set_id,
+        "source_sheet": resolved_source,
+        # Confirmation belongs to the row metadata below. Including a stale nested actor in the
+        # content hash made an unchanged schedule look like a new take-off and staled every Site
+        # decision tied to it.
+        "confirmed_by": "",
+    })
+    schedule_json = canonical.model_dump_json(exclude={"confirmed_by"})
+    fingerprint = _schedule_fingerprint(schedule_json, resolved_source)
+    previous = conn.execute(
+        "SELECT schedule_fingerprint, schedule_revision FROM client_boq_station_schedules "
+        "WHERE set_id = ?", (set_id,),
+    ).fetchone()
+    previous_fingerprint = (previous["schedule_fingerprint"] or "") if previous else ""
+    previous_revision = int(previous["schedule_revision"] or 0) if previous else 0
+    revision = previous_revision if previous and previous_fingerprint == fingerprint else previous_revision + 1
     conn.execute(
         """
         INSERT INTO client_boq_station_schedules
-            (set_id, schedule_json, source_sheet, confirmed_by, confirmed_at, updated_by, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+            (set_id, schedule_json, source_sheet, schedule_fingerprint, schedule_revision,
+             confirmed_by, confirmed_at, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(set_id) DO UPDATE SET
             schedule_json = excluded.schedule_json, source_sheet = excluded.source_sheet,
+            schedule_fingerprint = excluded.schedule_fingerprint,
+            schedule_revision = excluded.schedule_revision,
             confirmed_by = excluded.confirmed_by, confirmed_at = excluded.confirmed_at,
             updated_by = excluded.updated_by, updated_at = excluded.updated_at
         """,
-        (set_id, schedule.model_dump_json(), source_sheet or schedule.source_sheet,
+        (set_id, schedule_json, resolved_source, fingerprint, revision,
          actor if confirmed else "", now if confirmed else None, actor, now),
     )
     conn.commit()
@@ -883,12 +994,13 @@ def save_site_criteria(conn: sqlite3.Connection, set_id: str, criteria: "SiteCri
 
 def load_station_classes(conn: sqlite3.Connection, set_id: str) -> dict[str, dict]:
     """station → {access_class, group_id, decided_by, decided_at}. Absent means undecided."""
+    fingerprint = current_site_basis_fingerprint(conn, set_id)
     rows = conn.execute(
         """
-        SELECT station, access_class, group_id, decided_by, decided_at
-        FROM client_boq_station_classes WHERE set_id = ?
+        SELECT station, access_class, group_id, decided_by, decided_at, schedule_fingerprint
+        FROM client_boq_station_classes WHERE set_id = ? AND schedule_fingerprint = ?
         """,
-        (set_id,),
+        (set_id, fingerprint),
     ).fetchall()
     return {row["station"]: dict(row) for row in rows}
 
@@ -904,21 +1016,24 @@ def save_station_class(conn: sqlite3.Connection, set_id: str, station: str, *,
     """
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    fingerprint = current_site_basis_fingerprint(conn, set_id)
     existing = conn.execute(
-        "SELECT group_id FROM client_boq_station_classes WHERE set_id = ? AND station = ?",
-        (set_id, station),
+        "SELECT group_id FROM client_boq_station_classes "
+        "WHERE set_id = ? AND station = ? AND schedule_fingerprint = ?",
+        (set_id, station, fingerprint),
     ).fetchone()
     resolved_group = existing["group_id"] if group_id is None and existing else (group_id or "")
     conn.execute(
         """
         INSERT INTO client_boq_station_classes
-            (set_id, station, access_class, group_id, decided_by, decided_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+            (set_id, station, access_class, group_id, decided_by, decided_at, schedule_fingerprint)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(set_id, station) DO UPDATE SET
             access_class = excluded.access_class, group_id = excluded.group_id,
-            decided_by = excluded.decided_by, decided_at = excluded.decided_at
+            decided_by = excluded.decided_by, decided_at = excluded.decided_at,
+            schedule_fingerprint = excluded.schedule_fingerprint
         """,
-        (set_id, station, access_class, resolved_group, actor, now),
+        (set_id, station, access_class, resolved_group, actor, now, fingerprint),
     )
     conn.commit()
 
@@ -929,28 +1044,37 @@ def load_hole_groups(conn: sqlite3.Connection, set_id: str, rev: int) -> list["H
     rows = conn.execute(
         """
         SELECT group_id, group_json FROM client_boq_hole_groups
-        WHERE set_id = ? AND rev = ? ORDER BY group_id
+        WHERE set_id = ? AND rev = ? AND schedule_fingerprint = ? ORDER BY group_id
         """,
-        (set_id, int(rev)),
+        (set_id, int(rev), current_site_basis_fingerprint(conn, set_id)),
     ).fetchall()
-    return [HoleGroup.model_validate_json(row["group_json"])
-            for row in rows if row["group_json"] and row["group_json"] != "{}"]
+    return [
+        HoleGroup.model_validate_json(row["group_json"]).model_copy(
+            update={"group_id": row["group_id"]}
+        )
+        for row in rows if row["group_json"] and row["group_json"] != "{}"
+    ]
 
 
 def save_hole_group(conn: sqlite3.Connection, set_id: str, rev: int, group_id: str,
                     group: "HoleGroup", actor: str = "") -> None:
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    stored_group = group.model_copy(update={"group_id": group_id})
     conn.execute(
         """
         INSERT INTO client_boq_hole_groups
-            (set_id, rev, group_id, group_json, badge, basis, updated_by, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (set_id, rev, group_id, group_json, badge, basis, updated_by, updated_at,
+             schedule_fingerprint)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(set_id, rev, group_id) DO UPDATE SET
             group_json = excluded.group_json, badge = excluded.badge, basis = excluded.basis,
-            updated_by = excluded.updated_by, updated_at = excluded.updated_at
+            updated_by = excluded.updated_by, updated_at = excluded.updated_at,
+            schedule_fingerprint = excluded.schedule_fingerprint
         """,
-        (set_id, int(rev), group_id, group.model_dump_json(), group.badge, group.basis, actor, now),
+        (set_id, int(rev), group_id, stored_group.model_dump_json(), stored_group.badge,
+         stored_group.basis, actor, now,
+         current_site_basis_fingerprint(conn, set_id)),
     )
     conn.commit()
 
@@ -1368,7 +1492,9 @@ def save_coverage_tick(conn: sqlite3.Connection, set_id: str, rev: int, full_ref
 # ---------------------------------------------------------------------------
 # Register + the review→estimate gate
 # ---------------------------------------------------------------------------
-def save_register(conn: sqlite3.Connection, register: DepartureRegister) -> None:
+def save_register(
+    conn: sqlite3.Connection, register: DepartureRegister, *, commit: bool = True,
+) -> None:
     """Persist the register to the tables (source of truth). Preserves the existing ``approved`` flag
     — assembling/re-running the review never silently re-opens or closes the gate; only the approve
     endpoint moves it."""
@@ -1380,7 +1506,138 @@ def save_register(conn: sqlite3.Connection, register: DepartureRegister) -> None
         """,
         {"set_id": register.set_id, "json": register.model_dump_json()},
     )
-    conn.commit()
+    if commit:
+        conn.commit()
+
+
+_REGISTER_HUMAN_FIELDS = {
+    "status", "decided_by", "register_status", "client_response", "contractor_response",
+}
+
+
+def review_findings_hash(register: DepartureRegister | None) -> str:
+    """Stable identity of what the review found, excluding every field a reviewer edits.
+
+    This is deliberately not the JSON blob hash. Confirming, dismissing, querying or drafting a
+    negotiation must not make the signed basis stale merely because the human-owned columns moved.
+    A new/removed line, changed citation, changed clause text, changed rationale or changed cash-flow
+    section *does* move it. Human verdict statuses are normalised rather than retained so changing a
+    verdict does not pretend the machine found a different contract.
+    """
+    if register is None:
+        return ""
+    payload = register.model_dump(mode="json")
+    payload.pop("approved", None)
+    for item in payload.get("items", []):
+        status = item.get("status", "")
+        for field in _REGISTER_HUMAN_FIELDS:
+            item.pop(field, None)
+        item["machine_status"] = "human_decided" if status in models.HUMAN_VERDICTS else status
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def review_basis_hash(conn: sqlite3.Connection, set_id: str) -> str:
+    """Identity of the exact tender/criteria/review basis a person is being asked to sign.
+
+    It combines the operative part revisions, accepted documents (including a covering-letter-only
+    addendum), the parsed clauses used by a loose-file review, the enabled criteria library, and the
+    machine-owned review findings. Merely *receiving* an unapproved addendum is excluded.
+
+    ``""`` means this is a legacy/test row with no review evidence at all. That keeps old isolated
+    decision records readable while real tender sets fail closed on a missing legacy basis hash.
+    """
+    parts = [dict(row) for row in conn.execute(
+        """
+        SELECT p.part_id, p.n, p.title, r.rev, r.doc_id, r.start_page, r.end_page,
+               r.scanned, r.source_doc, r.context_json
+        FROM client_boq_parts p
+        JOIN client_boq_part_revisions r
+          ON r.set_id = p.set_id AND r.part_id = p.part_id
+         AND r.rev = (SELECT MAX(r2.rev) FROM client_boq_part_revisions r2
+                      WHERE r2.set_id = p.set_id AND r2.part_id = p.part_id)
+        WHERE p.set_id = ? ORDER BY p.n, p.part_id
+        """,
+        (set_id,),
+    ).fetchall()]
+    documents = [dict(row) for row in conn.execute(
+        """
+        SELECT d.doc_id, d.filename, d.kind, d.ref, d.seq, d.note
+        FROM client_boq_documents d
+        WHERE d.set_id = ? AND (
+            d.applied_at IS NOT NULL OR EXISTS (
+                SELECT 1 FROM client_boq_part_revisions r
+                WHERE r.set_id = d.set_id AND r.doc_id = d.doc_id
+            )
+        )
+        ORDER BY d.seq, d.doc_id
+        """,
+        (set_id,),
+    ).fetchall()]
+    row = conn.execute(
+        "SELECT parsed_json FROM client_boq_document_sets WHERE set_id = ?", (set_id,)
+    ).fetchone()
+    parsed_blob = (row["parsed_json"] if row else "") or ""
+    parsed = parsed_blob if parsed_blob not in {"", "{}"} else ""
+    reg_row = conn.execute(
+        "SELECT register_json FROM client_boq_review_registers WHERE set_id = ?", (set_id,)
+    ).fetchone()
+    register: DepartureRegister | None = None
+    if reg_row and reg_row["register_json"] and reg_row["register_json"] != "{}":
+        try:
+            register = DepartureRegister.model_validate_json(reg_row["register_json"])
+        except (ValueError, TypeError):
+            # Corrupt evidence must change the basis, not disappear from it.
+            parsed = f"{parsed}\nUNREADABLE_REGISTER:{reg_row['register_json']}"
+
+    if not parts and not documents and not parsed and register is None:
+        return ""
+
+    criteria = [dict(r) for r in conn.execute(
+        """
+        SELECT id, category_id, category, clause_area, acceptable_position, why_it_matters,
+               red_flag, is_placeholder, enabled, sort_order
+        FROM client_boq_criteria WHERE enabled = 1 ORDER BY sort_order, id
+        """
+    ).fetchall()]
+    thresholds = [dict(r) for r in conn.execute(
+        "SELECT id, rule, extract_field, enabled FROM client_boq_threshold_rules "
+        "WHERE enabled = 1 ORDER BY id"
+    ).fetchall()]
+    payload = {
+        "parts": parts,
+        "accepted_documents": documents,
+        "parsed": parsed,
+        "criteria": criteria,
+        "thresholds": thresholds,
+        "findings_hash": review_findings_hash(register),
+    }
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def review_approval_state(conn: sqlite3.Connection, set_id: str) -> dict:
+    """Raw sign-off metadata plus whether it still applies to the current basis."""
+    row = conn.execute(
+        "SELECT approved, approved_at, approved_by, approval_note, approved_basis_hash "
+        "FROM client_boq_review_registers WHERE set_id = ?", (set_id,),
+    ).fetchone()
+    current = review_basis_hash(conn, set_id)
+    raw = bool(row and row["approved"])
+    signed = (row["approved_basis_hash"] or "") if row else ""
+    # No evidence at all is the legacy/unit-test seam. A real basis with a blank legacy signature is
+    # intentionally stale: live work must be re-signed once against something identifiable.
+    basis_current = bool(raw and (not current or (signed and signed == current)))
+    return {
+        "approved": basis_current,
+        "approval_recorded": raw,
+        "approved_at": (row["approved_at"] or "") if row else "",
+        "approved_by": (row["approved_by"] or "") if row else "",
+        "approval_note": (row["approval_note"] or "") if row else "",
+        "approved_basis_hash": signed,
+        "current_basis_hash": current,
+        "basis_current": basis_current,
+    }
 
 
 def load_register(conn: sqlite3.Connection, set_id: str) -> Optional[DepartureRegister]:
@@ -1393,33 +1650,48 @@ def load_register(conn: sqlite3.Connection, set_id: str) -> Optional[DepartureRe
     if not row or not row["register_json"] or row["register_json"] == "{}":
         return None
     reg = DepartureRegister.model_validate_json(row["register_json"])
-    reg.approved = bool(row["approved"])
+    reg.approved = review_approval_state(conn, set_id)["approved"]
     return reg
 
 
 def review_is_approved(conn: sqlite3.Connection, set_id: str) -> bool:
     """True when the review register for ``set_id`` is human-approved — the estimate gate."""
-    row = conn.execute(
-        "SELECT approved FROM client_boq_review_registers WHERE set_id = ?", (set_id,)
-    ).fetchone()
-    return bool(row and row["approved"])
+    return bool(review_approval_state(conn, set_id)["approved"])
 
 
-def set_review_approved(conn: sqlite3.Connection, set_id: str, approved: bool) -> None:
+def set_review_approved(
+    conn: sqlite3.Connection,
+    set_id: str,
+    approved: bool,
+    *,
+    actor: str = "",
+    note: str = "",
+    basis_hash: str | None = None,
+    commit: bool = True,
+) -> None:
     """Record the human approval decision on the register (the gate action). Upserts the row so it is
     safe even if called before a register was assembled (approved with no register is still a no-op
     for the estimate, which also requires a register)."""
     conn.execute(
         """
-        INSERT INTO client_boq_review_registers (set_id, approved, approved_at)
-        VALUES (?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END)
+        INSERT INTO client_boq_review_registers
+            (set_id, approved, approved_at, approved_by, approval_note, approved_basis_hash)
+        VALUES (?, ?, CASE WHEN ? THEN datetime('now') ELSE NULL END, ?, ?, ?)
         ON CONFLICT(set_id) DO UPDATE SET
             approved = excluded.approved,
-            approved_at = excluded.approved_at
+            approved_at = excluded.approved_at,
+            approved_by = excluded.approved_by,
+            approval_note = excluded.approval_note,
+            approved_basis_hash = excluded.approved_basis_hash
         """,
-        (set_id, 1 if approved else 0, 1 if approved else 0),
+        (
+            set_id, 1 if approved else 0, 1 if approved else 0,
+            actor if approved else "", note.strip() if approved else "",
+            (review_basis_hash(conn, set_id) if basis_hash is None else basis_hash) if approved else "",
+        ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -1533,7 +1805,7 @@ def list_documents(conn: sqlite3.Connection, set_id: str) -> list[dict]:
     drift, a join cannot.
     """
     rows = conn.execute(
-        "SELECT doc_id, filename, kind, ref, seq, received_at, note "
+        "SELECT doc_id, filename, kind, ref, seq, received_at, note, applied_at, applied_by "
         "FROM client_boq_documents WHERE set_id = ? ORDER BY seq",
         (set_id,),
     ).fetchall()
@@ -1542,7 +1814,33 @@ def list_documents(conn: sqlite3.Connection, set_id: str) -> list[dict]:
             "SELECT DISTINCT doc_id FROM client_boq_part_revisions WHERE set_id = ?", (set_id,)
         )
     }
-    return [{**dict(row), "applied": row["doc_id"] in applied} for row in rows]
+    return [
+        {**dict(row), "applied": bool(row["applied_at"] or row["doc_id"] in applied)}
+        for row in rows
+    ]
+
+
+def mark_document_applied(
+    conn: sqlite3.Connection, set_id: str, doc_id: str, actor: str = "", *, commit: bool = True,
+) -> None:
+    """Record that the human accepted a received document at the change-mapping gate.
+
+    This cannot be inferred solely from part revisions: an addendum letter can amend instructions or
+    tender dates without carrying a replacement PDF. ``COALESCE`` preserves the first acceptance
+    timestamp when the same gate submission is retried; the latest named reviewer is still useful.
+    """
+    cur = conn.execute(
+        """
+        UPDATE client_boq_documents
+        SET applied_at = COALESCE(applied_at, datetime('now')), applied_by = ?
+        WHERE set_id = ? AND doc_id = ?
+        """,
+        (actor, set_id, doc_id),
+    )
+    if cur.rowcount != 1:
+        raise ValueError(f"No document {doc_id!r} on set {set_id!r}.")
+    if commit:
+        conn.commit()
 
 
 def save_parts(conn: sqlite3.Connection, set_id: str, parts: list[PartSpec],
@@ -1730,7 +2028,9 @@ def open_register_rfi_id(conn: sqlite3.Connection, set_id: str, register_item: i
     return row["rfi_id"] if row else ""
 
 
-def save_rfi(conn: sqlite3.Connection, set_id: str, item: RFIItem) -> RFIItem:
+def save_rfi(
+    conn: sqlite3.Connection, set_id: str, item: RFIItem, *, commit: bool = True,
+) -> RFIItem:
     """Raise or update one question. Returns it with its id assigned.
 
     An id-less question from a register line REUSES the open question that line already raised —
@@ -1773,7 +2073,8 @@ def save_rfi(conn: sqlite3.Connection, set_id: str, item: RFIItem) -> RFIItem:
         """,
         {"set_id": set_id, **item.model_dump(exclude={"raised_at"})},
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return item
 
 
@@ -2335,7 +2636,8 @@ def save_letter_artifact(ws: Workspace, tender_id: str, letter: LetterOfOffer) -
 # it, and only a confirmation writes the model. See the table comment in `models.py`.
 _CONDITION_COLUMNS = (
     "set_id, condition_id, text, note, created_by, created_at, proposed_path, proposed_value, "
-    "proposal_basis, proposal_source, status, decided_by, decided_at, applied_value, born_of_seq"
+    "proposal_basis, proposal_source, status, decided_by, decided_at, applied_value, born_of_seq, "
+    "applied_path, before_value, applied_model_hash, reverted_at, revert_note"
 )
 
 
@@ -2381,18 +2683,39 @@ def save_condition_proposal(conn: sqlite3.Connection, set_id: str, condition_id:
 
 
 def decide_condition(conn: sqlite3.Connection, set_id: str, condition_id: str, *, status: str,
-                     actor: str = "", applied_value: Optional[float] = None) -> None:
+                     actor: str = "", applied_value: Optional[float] = None,
+                     applied_path: str = "", before_value: Optional[float] = None,
+                     applied_model_hash: str = "", reverted: bool = False,
+                     revert_note: str = "") -> None:
     """The human's verdict. The SOLE writer of `status` — no stage and no model call reaches it."""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    conn.execute(
-        """
-        UPDATE client_boq_conditions
-           SET status = ?, decided_by = ?, decided_at = ?, applied_value = ?
-         WHERE set_id = ? AND condition_id = ?
-        """,
-        (status, actor, now, applied_value, set_id, condition_id),
-    )
+    if status == "confirmed":
+        conn.execute(
+            """
+            UPDATE client_boq_conditions
+               SET status = ?, decided_by = ?, decided_at = ?, applied_value = ?,
+                   applied_path = ?, before_value = ?, applied_model_hash = ?,
+                   reverted_at = NULL, revert_note = ''
+             WHERE set_id = ? AND condition_id = ?
+            """,
+            (status, actor, now, applied_value, applied_path, before_value,
+             applied_model_hash, set_id, condition_id),
+        )
+    else:
+        # Keep the original before/after pair as audit evidence. A rejection/undo changes whether
+        # it is in force; it must not erase what the confirmation actually wrote.
+        conn.execute(
+            """
+            UPDATE client_boq_conditions
+               SET status = ?, decided_by = ?, decided_at = ?,
+                   reverted_at = CASE WHEN ? THEN ? ELSE reverted_at END,
+                   revert_note = CASE WHEN ? THEN ? ELSE revert_note END
+             WHERE set_id = ? AND condition_id = ?
+            """,
+            (status, actor, now, int(reverted), now, int(reverted), revert_note,
+             set_id, condition_id),
+        )
     conn.commit()
 
 

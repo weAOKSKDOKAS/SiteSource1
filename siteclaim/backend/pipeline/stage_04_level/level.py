@@ -135,9 +135,14 @@ def _scope_basis(
             canon_by_unit.setdefault(c.package_key, []).append(c)
 
     peer_amounts: dict[str, list[float]] = {}
+    canonical = {c.norm_ref: c for items in canon_by_unit.values() for c in items if c.norm_ref}
     for reply in replies:
         for line in reply.line_items:
-            amount = computable_amount(line)
+            c = canonical.get(normalize_ref(line.item_ref))
+            if c is not None and line.rate is not None and c.qty is not None:
+                amount = round(c.qty * line.rate, 2)
+            else:
+                amount = computable_amount(line)
             if amount is not None:
                 peer_amounts.setdefault(normalize_ref(line.item_ref), []).append(amount)
     from statistics import median
@@ -187,9 +192,10 @@ def level_bids(
             # (exact ref, then description) that grouped the lines. So a line matched by description
             # (a garbled / absent ref) marks its canonical item returned and is NOT then double-counted
             # as an unpriced gap valued at the peer price.
+            routed = route_items(reply.line_items, scope) if scope is not None else []
             returned = {
                 normalize_ref(r.canonical_ref)
-                for r in (route_items(reply.line_items, scope) if scope is not None else [])
+                for r in routed
                 if r.canonical_ref and r.package_key == reply.trade
             }
             unpriced = [
@@ -197,7 +203,20 @@ def level_bids(
                 for c in canon_by_unit.get(reply.trade, [])
                 if c.norm_ref and c.norm_ref not in returned
             ]
-            levelled.append(level_reply(reply, firm_name, peer, unpriced_scope=unpriced))
+            canonical_for_unit = {
+                c.norm_ref: c for c in canon_by_unit.get(reply.trade, []) if c.norm_ref
+            }
+            tender_basis = {}
+            for routed_line in routed:
+                if routed_line.package_key != reply.trade or not routed_line.canonical_ref:
+                    continue
+                c = canonical_for_unit.get(normalize_ref(routed_line.canonical_ref))
+                if c is not None:
+                    tender_basis[routed_line.line.item_ref] = (c.item_ref, c.qty, c.unit)
+            levelled.append(level_reply(
+                reply, firm_name, peer, unpriced_scope=unpriced,
+                tender_basis=tender_basis if scope is not None else None,
+            ))
         return levelled
     finally:
         if own_conn:

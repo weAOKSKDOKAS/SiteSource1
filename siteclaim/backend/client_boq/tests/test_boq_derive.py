@@ -154,7 +154,10 @@ class TestGrouping:
     def test_a_group_says_what_it_still_needs(self, schedule):
         group = summarise(HoleGroup(label="G", stations=["ABH00"]), schedule)
         assert "access class" in group.ready() and "soil output (m/day)" in group.ready()
-        ready = group.model_copy(update={"access_class": CLASS_A, "soil_output": 12})
+        ready = group.model_copy(update={
+            "access_class": CLASS_A, "soil_output": 12,
+            "transport": "vehicle", "basis": "Road access checked against the plan.",
+        })
         assert ready.ready() == []
 
 

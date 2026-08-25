@@ -1,4 +1,4 @@
-"""Specifications are deferred by default, named rather than dropped, and one flag brings them back.
+"""Specifications are read by default; an explicit partial run defers and names them.
 
 CEDD ND/2025/04 extracts to 206 parts. The old skip-list — ``{pricing, drawings}`` — was sized for
 a set holding one bill plus a few contract documents, and on this pack it left roughly 150
@@ -33,9 +33,13 @@ def _part(n, abbr, category):
 
 def _run(parts, notes, **kw):
     """No readable file on disk — the partition is what is under test, and a missing path is
-    already a skip, so no model call and no PDF are involved."""
-    return s01_ingest.ingest_from_parts(
-        [(p, "") for p in parts], "ND/2025/04", on_note=notes.append, **kw)
+    now a fail-closed review error. Catch it here after the partition notes have been emitted; this
+    test concerns which categories were selected, not PDF reading."""
+    try:
+        return s01_ingest.ingest_from_parts(
+            [(p, "") for p in parts], "ND/2025/04", on_note=notes.append, **kw)
+    except s01_ingest.IncompleteReviewRead:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -49,8 +53,8 @@ def test_the_never_read_list_did_not_widen():
     assert not (s01_ingest.NON_CONTRACTUAL_CATEGORIES & s01_ingest.OPTIONAL_CATEGORIES)
 
 
-def test_the_default_run_defers_specifications():
-    assert s01_ingest.skip_set() == frozenset({"pricing", "drawings", "specifications"})
+def test_the_default_run_reads_specifications():
+    assert s01_ingest.skip_set() == frozenset({"pricing", "drawings"})
 
 
 def test_asking_for_specifications_reads_them():
@@ -83,8 +87,7 @@ _ND_SHAPE = [
 
 def test_the_contract_documents_are_read_and_the_appendices_are_not():
     notes: list[str] = []
-    parsed = _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set())
-    assert parsed.clauses == []          # no readable file on disk; the partition is the subject
+    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set(include_specifications=False))
     said = " ".join(notes)
     assert "2 part(s) were NOT read on this run" in said       # the two specifications
     assert "2 specifications" in said
@@ -105,7 +108,7 @@ def test_every_deferred_part_is_named():
     """The whole argument for this shape over an allow-list. A part an allow-list omits leaves no
     trace; a part this defers is listed by id, so the operator can see exactly what was set aside."""
     notes: list[str] = []
-    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set())
+    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set(include_specifications=False))
     said = " ".join(notes)
     assert "06-ps7 (specifications)" in said
     assert "07-ps31 (specifications)" in said
@@ -115,7 +118,7 @@ def test_the_two_reasons_are_reported_separately():
     """A bill was never going to be read. A specification was set aside by this run's settings.
     Reporting them in one sentence would make the reversible one look permanent."""
     notes: list[str] = []
-    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set())
+    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set(include_specifications=False))
     deferred = [n for n in notes if "read only on request" in n]
     never = [n for n in notes if "carries priced items, not clauses" in n]
     assert len(deferred) == 1 and len(never) == 1
@@ -128,7 +131,7 @@ def test_the_deferral_note_does_not_claim_specifications_are_uncontractual():
     """The honest statement is "usually not worth 150 calls", never "carries no obligation" — the
     preambles are the measurement rules and the specification body carries real obligations."""
     notes: list[str] = []
-    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set())
+    _run(_ND_SHAPE, notes, skip_categories=s01_ingest.skip_set(include_specifications=False))
     note = next(n for n in notes if "read only on request" in n)
     assert "not a claim that they carry none" in note
     assert "preambles are the measurement rules" in note
@@ -138,7 +141,8 @@ def test_a_set_of_only_specifications_is_not_told_to_upload_what_it_already_has(
     """The worst available wrong message: "Upload the conditions of contract" to somebody who
     uploaded them, because this run chose not to read them. Different state, different sentence."""
     notes: list[str] = []
-    _run([_part(1, "PS7", "specifications")], notes, skip_categories=s01_ingest.skip_set())
+    _run([_part(1, "PS7", "specifications")], notes,
+         skip_categories=s01_ingest.skip_set(include_specifications=False))
     said = " ".join(notes)
     assert "the documents ARE here" in said
     assert "Upload the conditions of contract" not in said

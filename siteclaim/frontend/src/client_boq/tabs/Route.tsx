@@ -62,7 +62,9 @@ export const ROUTE_LABEL: Record<string, string> = {
 function tradeLabel(trade: string): string {
   const [base, section] = trade.split(":");
   const label = base.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-  return section ? `${label} · Section ${section}` : label;
+  return section
+    ? `${label} · ${section === "__unallocated__" ? "Unallocated — review" : `Section ${section}`}`
+    : label;
 }
 
 /** A section header title is stored upper-case (DRILLING); show it in title case. */
@@ -138,6 +140,8 @@ export function RouteTab({
   onError,
   onRefresh,
   onTrack,
+  job,
+  onProgress,
 }: {
   data: SetData;
   onError: (message: string) => void;
@@ -146,6 +150,9 @@ export function RouteTab({
    *  is a BLOCKING endpoint with no job id, so `busy` below was the only record it was running —
    *  and `busy` is local state that dies with the tab. The work never stopped; the evidence did. */
   onTrack?: <T,>(label: string, run: () => Promise<T>) => Promise<T>;
+  /** Shell-owned job state survives navigation; a recovered scope split must still own this tab. */
+  job: JobState | null;
+  onProgress: (job: JobState | null) => void;
 }) {
   const setId = data.setId;
 
@@ -155,6 +162,12 @@ export function RouteTab({
   const [splitNotes, setSplitNotes] = useState<string[]>([]);
   /** The live split job, while one is running. Null in DEMO, where the split answers inline. */
   const [splitJob, setSplitJob] = useState<JobState | null>(null);
+  const recoveredSplitJob = job?.kind === "scope_split" &&
+    (job.status === "queued" || job.status === "running") ? job : null;
+  const activeSplitJob = splitJob &&
+    (splitJob.status === "queued" || splitJob.status === "running")
+    ? splitJob
+    : recoveredSplitJob;
   const [proposal, setProposal] = useState<BridgeRouteProposalRead | null>(null);
   const [decisions, setDecisions] = useState<BridgeRouteDecisions | null>(null);
   const [chosen, setChosen] = useState<Record<string, string>>({});
@@ -205,6 +218,14 @@ export function RouteTab({
     void load();
   }, [load]);
 
+  // A split adopted by the shell may finish after this tab remounts. Reload its persisted result
+  // on the terminal state; the parent refresh alone does not recreate this tab's local `split`.
+  useEffect(() => {
+    if (job?.kind === "scope_split" && ["done", "cancelled", "error"].includes(job.status)) {
+      void load();
+    }
+  }, [job?.kind, job?.status, load]);
+
   const LABEL: Record<Exclude<typeof busy, "">, string> = {
     bill: "Confirming the priced bill",
     split: "Splitting the bill into packages",
@@ -219,7 +240,11 @@ export function RouteTab({
     // `onError` and then outliving the condition it described.
     onError("");
     try {
-      await (onTrack ? onTrack(LABEL[kind as Exclude<typeof busy, "">] ?? "Working", fn) : fn());
+      // The scope split already has a real server job with an id, stage, progress and Stop. Do not
+      // also register it as a second anonymous shell action.
+      await (kind !== "split" && onTrack
+        ? onTrack(LABEL[kind as Exclude<typeof busy, "">] ?? "Working", fn)
+        : fn());
     } catch (e: unknown) {
       const err = e as Error & { status?: number };
       // A 409 from the review gate is not a failure — it is the gate saying it has not been
@@ -238,6 +263,15 @@ export function RouteTab({
     run("bill", async () => {
       const next = await api.bridge.confirmBillParts(setId, picked);
       setCandidates(next);
+      // A bill confirmation changes the priced facts every downstream stage is derived from.
+      // Clear the old split/routing immediately; showing green checks until a reload made stale
+      // decisions look current and actionable.
+      setSplit(null);
+      setSplitNotes([]);
+      setProposal(null);
+      setDecisions(null);
+      setChosen({});
+      setTouched(new Set());
       await onRefresh();
     });
 
@@ -247,34 +281,55 @@ export function RouteTab({
   // button that goes quiet and a request that never comes back.
   const runSplit = () =>
     run("split", async () => {
-      const res = await api.bridge.runSplitToCompletion(setId, setSplitJob);
-      setSplitJob(null);
-      if (!res) return;            // cancelled — the operator's decision, not a failure
-      setSplit(res.scope);
-      setSplitNotes(res.notes);
-      await onRefresh();
+      const report = (state: JobState) => {
+        setSplitJob(state);
+        onProgress(state);
+      };
+      try {
+        const res = await api.bridge.runSplitToCompletion(setId, report);
+        if (!res) return;            // cancelled — the operator's decision, not a failure
+        setSplit(res.scope);
+        setSplitNotes(res.notes);
+        setProposal(null);
+        setDecisions(null);
+        setChosen({});
+        setTouched(new Set());
+        await onRefresh();
+      } finally {
+        setSplitJob(null);
+        onProgress(null);
+      }
     });
 
   const cancelSplit = async () => {
-    if (splitJob?.job_id) await api.cancelJob(splitJob.job_id).catch(() => undefined);
+    if (activeSplitJob?.job_id) await api.cancelJob(activeSplitJob.job_id).catch(() => undefined);
   };
 
   const analyze = () =>
     run("analyze", async () => {
       setGate("");
       const res = await api.bridge.analyzeRoutes(setId);
-      setProposal({
-        set_id: res.set_id,
-        run_ref: res.run_ref,
-        packages: res.packages,
-        // A fresh analysis recomputes BOTH sides from the same split, so nothing can be stale.
-        stale_packages: [],
-        notes: res.notes ?? [],
-        open_queries: res.open_queries,
-        review_approved: true,
-        has_split: true,
-      });
-      setChosen(Object.fromEntries(res.packages.map((p) => [p.package_key, p.recommended_route])));
+      // Read the persisted proposal back immediately. POST returns the model result but the pure
+      // GET also carries the actual review gate state; hard-coding it true erased a soft-gate
+      // warning from the tab's own state.
+      const persisted = await api.bridge.proposal(setId);
+      setProposal(persisted);
+      // A re-proposal updates the machine's advice; it must not reset a person's retained answer
+      // and then let Confirm silently overwrite it. Read back the surviving decisions and use a
+      // recommendation only for genuinely new/undecided packages.
+      const saved = await api.bridge.decisions(setId).catch(() => decisions);
+      setDecisions(saved);
+      const recorded = Object.fromEntries(
+        (saved?.decisions ?? []).map((d) => [d.package_key, d.chosen_route]),
+      );
+      setChosen(
+        Object.fromEntries(
+          res.packages.map((p) => [
+            p.package_key,
+            recorded[p.package_key] ?? p.chosen_route ?? p.recommended_route,
+          ]),
+        ),
+      );
       setTouched(new Set());
       // In soft mode the analyze call SUCCEEDS on an unapproved register and says so in `notes`.
       // That sentence is the entire safety of the soft gate — a bypass nobody is told about is a
@@ -324,8 +379,13 @@ export function RouteTab({
     return all.filter((p) => p.proposed || p.confirmed || picked.includes(p.part_id));
   }, [candidates, showAllParts, picked]);
   const hiddenCount = (candidates?.parts.length ?? 0) - visibleParts.length;
-  const decided = Boolean(decisions?.decisions.length);
   const packages = proposal?.packages ?? [];
+  const recordedByKey = useMemo(
+    () => Object.fromEntries((decisions?.decisions ?? []).map((d) => [d.package_key, d.chosen_route])),
+    [decisions],
+  );
+  const recordedCount = packages.filter((p) => recordedByKey[p.package_key] != null).length;
+  const decided = packages.length > 0 && recordedCount === packages.length;
   const counts = useMemo(() => {
     const self = packages.filter((p) => (chosen[p.package_key] ?? p.recommended_route) === "self_perform").length;
     return { self, sublet: packages.length - self };
@@ -373,6 +433,7 @@ export function RouteTab({
                   <input
                     type="checkbox"
                     checked={on}
+                    disabled={Boolean(activeSplitJob)}
                     onChange={() =>
                       setPicked((cur) =>
                         cur.includes(p.part_id) ? cur.filter((x) => x !== p.part_id) : [...cur, p.part_id],
@@ -434,7 +495,7 @@ export function RouteTab({
             <Button
               variant="brass"
               onClick={confirmBill}
-              disabled={busy !== "" || picked.length === 0}
+              disabled={busy !== "" || picked.length === 0 || Boolean(activeSplitJob)}
               disabledReason={picked.length === 0 ? "Choose at least one part — the bill is what produces every priced line." : undefined}
             >
               {busy === "bill" ? "Confirming…" : billConfirmed ? "Re-confirm bill" : "Confirm bill"}
@@ -453,21 +514,25 @@ export function RouteTab({
           ) : (
             <>
               <div className="flex items-center gap-2">
-                <Button variant={split ? "outline" : "brass"} onClick={runSplit} disabled={busy !== ""}>
-                  {busy === "split" ? "Splitting…" : split ? "Re-run the split" : "Run the split"}
+                <Button
+                  variant={split ? "outline" : "brass"}
+                  onClick={runSplit}
+                  disabled={busy !== "" || Boolean(activeSplitJob)}
+                >
+                  {activeSplitJob ? "Split in progress…" : busy === "split" ? "Splitting…" : split ? "Re-run the split" : "Run the split"}
                 </Button>
-                {splitJob && splitJob.status !== "done" && (
+                {activeSplitJob && (
                   <>
                     <span className="text-[11px] uppercase tracking-wide text-cb-muted">
-                      {splitJob.stage || splitJob.status}
-                      {(splitJob.total ?? 0) > 0 && ` · ${splitJob.done}/${splitJob.total} documents`}
+                      {activeSplitJob.stage || activeSplitJob.status}
+                      {(activeSplitJob.total ?? 0) > 0 && ` · ${activeSplitJob.done}/${activeSplitJob.total} documents`}
                     </span>
-                    <Button variant="outline" onClick={cancelSplit} disabled={splitJob.cancel_requested}>
-                      {splitJob.cancel_requested ? "Stopping…" : "Stop"}
+                    <Button variant="outline" onClick={cancelSplit} disabled={activeSplitJob.cancel_requested}>
+                      {activeSplitJob.cancel_requested ? "Stopping…" : "Stop"}
                     </Button>
                   </>
                 )}
-                {split && !splitJob && (
+                {split && !activeSplitJob && (
                   <span className="text-[11px] text-cb-muted">
                     {split.packages.length} packages ·{" "}
                     {split.packages.reduce((n, p) => n + p.sor_items.length, 0)} priced lines
@@ -534,7 +599,7 @@ export function RouteTab({
                   )}
                 </p>
                 <div className="flex items-center gap-2">
-                  <Button variant="outline" onClick={analyze} disabled={busy !== ""}>
+                  <Button variant="outline" onClick={analyze} disabled={busy !== "" || Boolean(activeSplitJob)}>
                     {busy === "analyze"
                       ? "Proposing…"
                       : packages.length
@@ -542,7 +607,7 @@ export function RouteTab({
                         : "Propose routing"}
                   </Button>
                   {packages.length > 0 && (
-                    <Button variant="brass" onClick={confirmRoutes} disabled={busy !== ""}>
+                    <Button variant="brass" onClick={confirmRoutes} disabled={busy !== "" || Boolean(activeSplitJob)}>
                       {busy === "confirm" ? "Recording…" : decided ? "Re-confirm routing" : "Confirm routing"}
                     </Button>
                   )}
@@ -559,7 +624,15 @@ export function RouteTab({
                       // After a reload the toggles are seeded from the RECORDED decisions — the
                       // person's own, not the machine's — and the sentence must not confuse the
                       // two: brass is only brass the first time round.
-                      const rest = decided ? "as already recorded" : "still on the machine's recommendation";
+                      const untouchedRecorded = packages.filter(
+                        (p) => !touched.has(p.package_key) && recordedByKey[p.package_key] != null,
+                      ).length;
+                      const untouchedSuggested = defaulted - untouchedRecorded;
+                      const rest = untouchedSuggested === 0
+                        ? "as already recorded"
+                        : untouchedRecorded === 0
+                          ? "still on the machine's recommendation"
+                          : `${untouchedRecorded} already recorded and ${untouchedSuggested} still on the machine's recommendation`;
                       const sentence = defaulted === 0
                         ? `Records ${packages.length} route${packages.length === 1 ? "" : "s"} — every one set by you this visit.`
                         : pressed === 0
@@ -664,6 +737,7 @@ export function RouteTab({
                         {["self_perform", "sublet"].map((r) => (
                           <button
                             key={r}
+                            disabled={Boolean(activeSplitJob)}
                             onClick={() => {
                               setChosen((cur) => ({ ...cur, [p.package_key]: r }));
                               setTouched((cur) => new Set(cur).add(p.package_key));

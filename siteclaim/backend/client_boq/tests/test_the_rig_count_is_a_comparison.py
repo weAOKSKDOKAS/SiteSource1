@@ -17,7 +17,7 @@ import pytest
 
 from client_boq.boq import optimiser as opt
 from client_boq.boq.model import default_model
-from client_boq.boq.programme import Quantities, derive
+from client_boq.boq.programme import Quantities, derive, select_resources
 
 TECHNOPOLE = Quantities(holes=91, soil_m=2300.0, rock_m=600.0, hard_m=100.0)
 
@@ -66,6 +66,31 @@ def test_mobilisation_rises_one_spread_at_a_time():
     assert mob_per_rig == pytest.approx(5000 * 2 + 1500 * 2), "the model's own mobilise components"
     for option in curve.options:
         assert option.mob_cost == pytest.approx(mob_per_rig * option.n)
+
+
+def test_one_option_can_use_a_separate_confirmed_mobilisation_count():
+    programme, model = _programme()
+    option = opt.option_for(programme, model, rigs=3, mobilisations=2)
+    assert option.n == 3 and option.mobilisations == 2
+    assert option.mob_cost == pytest.approx(opt.mob_cost_per_rig(model)[0] * 2)
+    assert option.duration_work_days == pytest.approx(programme.work_days / 3)
+
+
+def test_the_selected_resources_drive_spread_duration_and_mobilisation_buildup():
+    from client_boq.boq.buildup import build, build_spread
+
+    programme, model = _programme()
+    select_resources(programme, model, rigs=3, mobilisations=2)
+    spread = build_spread(programme, model)
+    buildup = build(programme, model, spread)
+    mob = buildup.index()["mobilise"]
+
+    assert spread.gfts_required == math.ceil(3 / spread.gft_ratio)
+    assert spread.site_team_cost_programme == pytest.approx(
+        spread.cost_per_contract_day * spread.site_teams * programme.work_days / 3
+    )
+    assert mob.quantity == 2
+    assert mob.total_cost == pytest.approx(mob.unit_cost * 2)
 
 
 def test_infeasible_counts_are_marked_not_dropped():
@@ -179,3 +204,82 @@ def test_the_costing_payload_carries_the_curve(tmp_path, monkeypatch):
     assert body["optimiser"]["proposal_n"] is not None
     assert body["optimiser"]["gft_ratio"] == 6.0
     assert body["optimiser"]["site_teams"] == 1.0
+
+
+def test_a_programme_choice_is_confirmed_applied_and_clearable(tmp_path, monkeypatch):
+    """The curve is evidence; the saved human choice is what authoritative costing uses."""
+    from fastapi.testclient import TestClient
+
+    from client_boq.tests._bqfixture import build_bill_workbook
+
+    pytest.importorskip("openpyxl")
+    monkeypatch.setenv("SITESOURCE_WORKDIR", str(tmp_path / "workspace-choice"))
+    from api import app
+
+    client = TestClient(app)
+    path = build_bill_workbook(tmp_path / "bq-choice.xlsx", 0)
+    with open(path, "rb") as handle:
+        imported = client.post(
+            "/client-boq/boq/import", data={"set_id": "programme-choice"},
+            files={"file": (path.name, handle.read(),
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")})
+    assert imported.status_code == 200, imported.text
+
+    before = client.get("/client-boq/costing/programme-choice").json()
+    assert before["programme_choice"]["current"] is False
+    selected = before["optimiser"]["proposal_n"] or before["optimiser"]["floor_n"]
+    mobilisations = selected + 1
+    saved = client.post(
+        "/client-boq/costing/programme-choice",
+        headers={"X-CBOQ-Actor": "Estimator"},
+        json={
+            "set_id": "programme-choice", "rigs": selected,
+            "mobilisations": mobilisations, "work_days_source": "band",
+            "basis": "Selected after comparing duration, mobilisation and supervision cost.",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["programme_choice"]["current"] is True
+
+    after = client.get("/client-boq/costing/programme-choice").json()
+    assert after["programme"]["selected_rigs"] == selected
+    assert after["programme"]["selected_mobilisations"] == mobilisations
+    mobilisation = next(row for row in after["buildup"]["rows"] if row["key"] == "mobilise")
+    assert mobilisation["quantity"] == mobilisations
+    assert mobilisation["total_cost"] == pytest.approx(
+        mobilisation["unit_cost"] * mobilisations
+    )
+
+    cleared = client.delete("/client-boq/costing/programme-choice/programme-choice")
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["programme_choice"]["current"] is False
+
+
+def test_site_groups_cannot_be_selected_before_the_current_map_basis_is_complete(
+    tmp_path, monkeypatch,
+):
+    from fastapi.testclient import TestClient
+
+    from client_boq.tests._bqfixture import build_bill_workbook
+
+    pytest.importorskip("openpyxl")
+    monkeypatch.setenv("SITESOURCE_WORKDIR", str(tmp_path / "workspace-site-choice"))
+    from api import app
+
+    client = TestClient(app)
+    path = build_bill_workbook(tmp_path / "bq-site-choice.xlsx", 0)
+    with open(path, "rb") as handle:
+        client.post(
+            "/client-boq/boq/import", data={"set_id": "site-choice"},
+            files={"file": (path.name, handle.read(),
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")})
+    response = client.post(
+        "/client-boq/costing/programme-choice",
+        headers={"X-CBOQ-Actor": "Estimator"},
+        json={
+            "set_id": "site-choice", "rigs": 12, "mobilisations": 12,
+            "work_days_source": "site_groups", "basis": "Use checked production groups.",
+        },
+    )
+    assert response.status_code == 409
+    assert "Site groups cannot drive" in response.text

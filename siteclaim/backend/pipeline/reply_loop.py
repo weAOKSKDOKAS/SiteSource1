@@ -26,6 +26,8 @@ no socket offline; the module imports no provider SDK.
 from __future__ import annotations
 
 import json
+import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -39,6 +41,7 @@ from schemas.models import BidReply
 _REGISTRY_FILE = "dispatch_registry.json"
 _REPLIES_FILE = "replies.json"
 _MIN_FALLBACK_CONFIDENCE = 0.6
+_JSON_LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
@@ -55,24 +58,31 @@ def make_ref(tender_id: str, firm_id: str, trade: str) -> str:
 
 def subject_with_ref(subject: str, ref: str) -> str:
     """Append the correlation tag the reply poller reads back off the reply's subject."""
-    return f"{subject} [SiteSource Ref: {ref}]"
+    tag = f"[SiteSource Ref: {ref}]"
+    # A reviewed draft already carries its tag.  Reusing it at the Gmail hand-off must not append a
+    # second copy merely because the bundle is being materialised again.
+    return subject if tag in subject else f"{subject} {tag}"
 
 
 # ---------------------------------------------------------------------------
 # JSON helpers
 # ---------------------------------------------------------------------------
 def _read_json(path: Path, default):
-    if not path.is_file():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return default
+    with _JSON_LOCK:
+        if not path.is_file():
+            return default
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return default
 
 
 def _write_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _JSON_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pending = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        pending.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+        pending.replace(path)
 
 
 # ---------------------------------------------------------------------------
@@ -82,23 +92,49 @@ def _registry_path(ws: Workspace) -> Path:
     return ws.root / _REGISTRY_FILE
 
 
-def record_dispatch(ws: Workspace, ref: str, tender_id: str, firm_id: str, trade: str) -> None:
-    """Record the ref -> tender/firm/trade mapping so inbound can resolve it."""
-    registry = _read_json(_registry_path(ws), {})
-    registry[ref] = {"tender_id": tender_id, "firm_id": firm_id, "trade": trade}
-    _write_json(_registry_path(ws), registry)
+def record_dispatch(
+    ws: Workspace,
+    ref: str,
+    tender_id: str,
+    firm_id: str,
+    trade: str,
+    *,
+    state: str = "sent",
+) -> None:
+    """Record correlation identity and its transport state.
+
+    A Gmail draft is resolvable if it is later sent, but it is not yet an outstanding enquiry.
+    Keeping those two facts on one row prevents ``drafts.create`` from starting response aging.
+    """
+    with _JSON_LOCK:
+        registry = _read_json(_registry_path(ws), {})
+        registry[ref] = {
+            "tender_id": tender_id, "firm_id": firm_id, "trade": trade, "state": state,
+        }
+        _write_json(_registry_path(ws), registry)
 
 
 def resolve_ref(ws: Workspace, ref: str) -> Optional[dict]:
     """Resolve a correlation ref deterministically (the primary path). None if unknown."""
     if not ref:
         return None
-    return _read_json(_registry_path(ws), {}).get(ref)
+    found = _read_json(_registry_path(ws), {}).get(ref)
+    if not found:
+        return None
+    return {key: found.get(key, "") for key in ("tender_id", "firm_id", "trade")}
+
+
+def dispatch_records(ws: Workspace) -> list[dict]:
+    """Every correlation row, including drafts and legacy records whose send state is unknown."""
+    return [
+        {"ref": ref, **info, "state": info.get("state", "recorded")}
+        for ref, info in _read_json(_registry_path(ws), {}).items()
+    ]
 
 
 def outstanding_dispatches(ws: Workspace) -> list[dict]:
-    """Every recorded dispatch (for the fallback matcher's candidate list)."""
-    return [{"ref": ref, **info} for ref, info in _read_json(_registry_path(ws), {}).items()]
+    """Enquiries known sent — draft/legacy rows do not start an awaiting clock."""
+    return [row for row in dispatch_records(ws) if row.get("state") == "sent"]
 
 
 # ---------------------------------------------------------------------------
@@ -131,9 +167,10 @@ def record_outbound(ws: Workspace, message_id: str, *, ref: str = "", to: str = 
     """
     if not message_id:
         return
-    ledger = _read_json(_outbound_path(ws), {})
-    ledger[message_id] = {"ref": ref, "to": to, "recorded_at": _now_iso()}
-    _write_json(_outbound_path(ws), ledger)
+    with _JSON_LOCK:
+        ledger = _read_json(_outbound_path(ws), {})
+        ledger[message_id] = {"ref": ref, "to": to, "recorded_at": _now_iso()}
+        _write_json(_outbound_path(ws), ledger)
 
 
 def outbound_message_ids(ws: Workspace) -> set[str]:
@@ -214,16 +251,20 @@ def accumulate_replies(
     re-levels or deletes. A record that is merely labelled is still history, and withdrawing stays
     the operator's only way to change a comparison.
     """
-    stamp = received_at or _now_iso()
-    records = _load_records(ws, tender_id)
-    incoming = {(r.firm_id, r.trade) for r in new_replies}
-    for rec in records:
-        if rec.get("status") == _ACTIVE and _key(rec["reply"]) in incoming:
-            rec["status"] = "superseded"
-    records.extend({"reply": r.model_dump(), "received_at": stamp, "status": _ACTIVE,
-                    "message_id": message_id} for r in new_replies)
-    _save_records(ws, tender_id, records)
-    return tender_replies(ws, tender_id)
+    with _JSON_LOCK:
+        stamp = received_at or _now_iso()
+        records = _load_records(ws, tender_id)
+        incoming = {(r.firm_id, r.trade) for r in new_replies}
+        for rec in records:
+            if rec.get("status") == _ACTIVE and _key(rec["reply"]) in incoming:
+                rec["status"] = "superseded"
+        records.extend({"reply": r.model_dump(), "received_at": stamp, "status": _ACTIVE,
+                        "message_id": message_id} for r in new_replies)
+        _save_records(ws, tender_id, records)
+        return [
+            BidReply.model_validate(r["reply"])
+            for r in records if r.get("status") == _ACTIVE
+        ]
 
 
 def accumulate_reply(ws: Workspace, tender_id: str, reply: BidReply) -> list[BidReply]:
@@ -234,15 +275,16 @@ def accumulate_reply(ws: Workspace, tender_id: str, reply: BidReply) -> list[Bid
 def withdraw_reply(ws: Workspace, tender_id: str, firm_id: str, package_key: str) -> bool:
     """Human gate: withdraw a firm's active reply for one routed unit from the comparison (marks it
     "withdrawn" — kept as history, never deleted). Returns True if an active reply was withdrawn."""
-    records = _load_records(ws, tender_id)
-    found = False
-    for rec in records:
-        if rec.get("status") == _ACTIVE and _key(rec["reply"]) == (firm_id, package_key):
-            rec["status"] = "withdrawn"
-            found = True
-    if found:
-        _save_records(ws, tender_id, records)
-    return found
+    with _JSON_LOCK:
+        records = _load_records(ws, tender_id)
+        found = False
+        for rec in records:
+            if rec.get("status") == _ACTIVE and _key(rec["reply"]) == (firm_id, package_key):
+                rec["status"] = "withdrawn"
+                found = True
+        if found:
+            _save_records(ws, tender_id, records)
+        return found
 
 
 def migrate_stale_replies(ws: Workspace, tender_id: str, scope) -> list[dict]:
@@ -255,33 +297,34 @@ def migrate_stale_replies(ws: Workspace, tender_id: str, scope) -> list[dict]:
     Idempotent: a record whose lines already all route to its own key is untouched."""
     from pipeline.stage_04_level.route_items import route_reply_lines  # lazy: no import cycle
 
-    records = _load_records(ws, tender_id)
-    needs_attention: list[dict] = []
-    changed = False
-    for rec in list(records):
-        if rec.get("status") != _ACTIVE:
-            continue
-        stored_key = rec["reply"].get("trade")
-        reply = BidReply.model_validate(rec["reply"])
-        result = route_reply_lines(reply.line_items, scope)
-        if set(result.by_key) == {stored_key} and not result.extras:
-            continue  # already correctly keyed — leave it
-        rec["status"] = "migrated"
-        changed = True
-        for key, lines in result.by_key.items():
-            records.append({
-                "reply": BidReply(firm_id=reply.firm_id, trade=key, line_items=lines,
-                                  exclusions=reply.exclusions).model_dump(),
-                "received_at": rec.get("received_at"), "status": _ACTIVE,
-            })
-        if result.extras or not result.by_key:
-            needs_attention.append({
-                "firm_id": reply.firm_id, "stale_key": stored_key or "",
-                "extras": len(result.extras), "rekeyed": bool(result.by_key),
-            })
-    if changed:
-        _save_records(ws, tender_id, records)
-    return needs_attention
+    with _JSON_LOCK:
+        records = _load_records(ws, tender_id)
+        needs_attention: list[dict] = []
+        changed = False
+        for rec in list(records):
+            if rec.get("status") != _ACTIVE:
+                continue
+            stored_key = rec["reply"].get("trade")
+            reply = BidReply.model_validate(rec["reply"])
+            result = route_reply_lines(reply.line_items, scope)
+            if set(result.by_key) == {stored_key} and not result.extras:
+                continue  # already correctly keyed — leave it
+            rec["status"] = "migrated"
+            changed = True
+            for key, lines in result.by_key.items():
+                records.append({
+                    "reply": BidReply(firm_id=reply.firm_id, trade=key, line_items=lines,
+                                      exclusions=reply.exclusions).model_dump(),
+                    "received_at": rec.get("received_at"), "status": _ACTIVE,
+                })
+            if result.extras or not result.by_key:
+                needs_attention.append({
+                    "firm_id": reply.firm_id, "stale_key": stored_key or "",
+                    "extras": len(result.extras), "rekeyed": bool(result.by_key),
+                })
+        if changed:
+            _save_records(ws, tender_id, records)
+        return needs_attention
 
 
 def comparison_path(ws: Workspace, tender_id: str) -> Path:

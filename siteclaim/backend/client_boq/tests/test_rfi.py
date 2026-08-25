@@ -55,15 +55,23 @@ def _items(client: TestClient, set_id: str) -> list[dict]:
     return client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
 
 
+def _settle(items: list[dict], **overrides: str) -> dict[str, str]:
+    """A closing request gives every machine finding an explicit human disposition."""
+    decisions = {str(item["item"]): "dismissed" for item in items}
+    decisions.update(overrides)
+    return decisions
+
+
 # ---------------------------------------------------------------------------
 # The fourth verdict
 # ---------------------------------------------------------------------------
 def test_query_is_a_verdict_the_human_gate_accepts(client):
     set_id = _reviewed(client)
-    target = _items(client, set_id)[0]["item"]
+    items = _items(client, set_id)
+    target = items[0]["item"]
 
     resp = client.post("/client-boq/review/approve", json={
-        "set_id": set_id, "decisions": {str(target): "query"}, "approved": True,
+        "set_id": set_id, "decisions": _settle(items, **{str(target): "query"}), "approved": True,
     })
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -78,7 +86,7 @@ def test_a_queried_line_stays_open_while_the_others_close(client):
 
     client.post("/client-boq/review/approve", json={
         "set_id": set_id,
-        "decisions": {str(queried): "query", str(dismissed): "dismissed"},
+        "decisions": _settle(items, **{str(queried): "query", str(dismissed): "dismissed"}),
         "approved": True,
     })
 
@@ -93,9 +101,10 @@ def test_an_open_query_does_not_block_pricing(client):
     # The decision this whole feature turns on: the submission deadline does not move because the
     # client has not replied, so the estimate must still be able to run.
     set_id = _reviewed(client)
-    target = _items(client, set_id)[0]["item"]
+    items = _items(client, set_id)
+    target = items[0]["item"]
     client.post("/client-boq/review/approve", json={
-        "set_id": set_id, "decisions": {str(target): "query"}, "approved": True,
+        "set_id": set_id, "decisions": _settle(items, **{str(target): "query"}), "approved": True,
     })
 
     gate = client.get(f"/client-boq/gate/{set_id}").json()
@@ -109,9 +118,11 @@ def test_an_open_query_does_not_block_pricing(client):
 
 def test_a_query_carries_the_citation_of_the_line_it_came_from(client):
     set_id = _reviewed(client)
-    line = next(i for i in _items(client, set_id) if i["clause"])
+    items = _items(client, set_id)
+    line = next(i for i in items if i["clause"])
     client.post("/client-boq/review/approve", json={
-        "set_id": set_id, "decisions": {str(line["item"]): "query"}, "approved": True,
+        "set_id": set_id,
+        "decisions": _settle(items, **{str(line["item"]): "query"}), "approved": True,
     })
 
     rfi = client.get(f"/client-boq/rfi/{set_id}").json()["items"][0]
@@ -122,7 +133,8 @@ def test_a_query_carries_the_citation_of_the_line_it_came_from(client):
 
 def test_a_citation_failed_line_can_be_queried_even_though_it_cannot_be_confirmed(client):
     set_id = _reviewed(client)
-    failed = next((i for i in _items(client, set_id) if i["status"] == "citation_failed"), None)
+    items = _items(client, set_id)
+    failed = next((i for i in items if i["status"] == "citation_failed"), None)
     if failed is None:
         pytest.skip("this fixture register has no citation_failed line")
 
@@ -133,7 +145,8 @@ def test_a_citation_failed_line_can_be_queried_even_though_it_cannot_be_confirme
 
     # Asking about it is exactly the right response, so it must be allowed.
     ok = client.post("/client-boq/review/approve", json={
-        "set_id": set_id, "decisions": {str(failed["item"]): "query"}, "approved": True,
+        "set_id": set_id,
+        "decisions": _settle(items, **{str(failed["item"]): "query"}), "approved": True,
     })
     assert ok.status_code == 200 and ok.json()["open_queries"] == 1
 

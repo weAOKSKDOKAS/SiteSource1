@@ -6,7 +6,7 @@ asked to rank. Two entry points share one principle:
 
 * :func:`rank_candidates` — shortlist ordering (Stage 02), by semantic
   ``match_score``; clean firms first, fatal-flagged firms after.
-* :func:`rank_by_total` — price ordering (Stage 05), by ``corrected_total``;
+* :func:`rank_by_total` — price ordering (Stage 05), by the normalized common-scope total;
   clean firms first (cheapest wins), fatal-flagged firms after and marked
   ``recommended_against`` with the citing rule. This is what catches the cheapest
   bidder that carries a winding-up petition.
@@ -39,8 +39,18 @@ def rank_candidates(candidates: list[Candidate]) -> list[Candidate]:
     return sorted(marked, key=lambda c: (c.recommended_against, -c.match_score))
 
 
+def comparison_total(firm: RankedFirm) -> float:
+    """The common-scope ranking basis, with compatibility for older stored payloads."""
+    if firm.normalized_total is not None:
+        return firm.normalized_total
+    if firm.evaluated_total is not None:
+        # Before `normalized_total` existed this field carried the normalized value.
+        return firm.evaluated_total
+    return firm.corrected_total
+
+
 def rank_by_total(firms: list[RankedFirm]) -> list[RankedFirm]:
-    """Order firms clean-first by ascending ``corrected_total``; fatal-flagged last.
+    """Order firms clean-first by ascending common-scope comparison; fatal-flagged last.
 
     Marks every fatal-flagged firm ``recommended_against`` with a citing reason, so
     the cheapest-but-flagged firm sinks below a pricier clean firm.
@@ -54,4 +64,10 @@ def rank_by_total(firms: list[RankedFirm]) -> list[RankedFirm]:
         )
         for firm in firms
     ]
-    return sorted(marked, key=lambda f: (f.recommended_against, f.corrected_total))
+    return sorted(
+        marked,
+        key=lambda f: (
+            f.recommended_against,
+            comparison_total(f),
+        ),
+    )

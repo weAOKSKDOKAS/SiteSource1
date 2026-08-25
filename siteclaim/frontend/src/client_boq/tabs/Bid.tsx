@@ -264,6 +264,16 @@ export function BidTab({
         {/* ---- the verdict ---- */}
         <section className="mt-6">
           <SectionLabel>THE DECISION</SectionLabel>
+          {decision && !decision.current && (
+            <div className="mt-2 rounded-cb-card border border-cb-bad bg-cb-bad-tint px-3 py-2">
+              <div className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-bad-dark">
+                DECISION OUT OF DATE
+              </div>
+              <p className="mt-1 font-cb-sans text-[11px] leading-[1.5] text-cb-bad-dark">
+                {decision.stale_reason}
+              </p>
+            </div>
+          )}
           <div className="mt-2 flex flex-wrap items-center gap-2">
             {VERDICTS.map((option) => (
               <button
@@ -328,6 +338,11 @@ export function BidTab({
                 <span className="font-cb-mono text-[10px] text-cb-faint">
                   {decision.decided_by} · {decision.decided_at?.slice(0, 16).replace("T", " ")}
                 </span>
+                {!decision.current && (
+                  <span className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-bad-dark">
+                    STALE — RECORD AGAIN
+                  </span>
+                )}
                 {overridden && (
                   <span className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-brass-text">
                     OVERRULES THE SUGGESTION

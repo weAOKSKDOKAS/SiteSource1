@@ -39,7 +39,7 @@ def test_a_dispatch_with_no_reply_is_reported_as_dispatched_not_received(ws):
     body = client.get("/tender/nd-2025-04/replies").json()
     assert body["dispatched"] == [
         {"firm_id": "F001", "trade": "electrical", "ref": "REF-1",
-         "firm_name": "F001", "received": False},
+         "firm_name": "F001", "received": False, "state": "sent"},
     ]
 
 
@@ -52,7 +52,7 @@ def test_a_replied_firm_stays_in_dispatched_and_is_flagged_received(ws):
     assert body["outstanding"] == []                      # dispatched-minus-replied drops it...
     assert body["dispatched"] == [                        # ...and this is why that is not enough
         {"firm_id": "F001", "trade": "electrical", "ref": "REF-1",
-         "firm_name": "F001", "received": True},
+         "firm_name": "F001", "received": True, "state": "sent"},
     ]
 
 

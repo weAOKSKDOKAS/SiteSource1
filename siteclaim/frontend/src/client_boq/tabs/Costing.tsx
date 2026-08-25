@@ -18,6 +18,7 @@ import type {
   CostingCheck,
   CostingResponse,
   PricedRow,
+  StoredProgrammeChoice,
   WhatIfApplyResponse,
   WhatIfResponse,
 } from "../types";
@@ -146,6 +147,30 @@ export function Costing({
           </Banner>
         )}
 
+        {!data.site_readiness.ready && data.site_readiness.blockers.length > 0 && (
+          <Banner tone="warn">
+            <p className="font-semibold">Site/maps costing is not ready for a final offer.</p>
+            {data.site_readiness.blockers.map((problem) => (
+              <p key={problem}>• {problem}</p>
+            ))}
+          </Banner>
+        )}
+
+        {!data.priced.sweep_clean && (
+          <Banner tone="warn">
+            <p className="font-semibold">
+              The unbilled-cost sweep is routed but has not reached these rates.
+            </p>
+            {data.priced.sweep_problems.map((problem) => (
+              <p key={problem}>• {problem}</p>
+            ))}
+            <p>
+              Spread {money(data.priced.sweep_spread_applied)} of {money(data.priced.sweep_spread_requested)};
+              loadings {money(data.priced.sweep_loading_applied)} of {money(data.priced.sweep_loading_requested)}.
+            </p>
+          </Banner>
+        )}
+
         {/* ---- what the engine concluded, and whether it trusts itself ---- */}
         <section className="mt-5">
           <SectionLabel>THE PROGRAMME</SectionLabel>
@@ -158,13 +183,18 @@ export function Costing({
             <Figure
               label="work-days (P50)"
               value={programme.work_days.toLocaleString("en-US", { maximumFractionDigits: 0 })}
-              note={`P10 ${programme.work_days_p10.toFixed(0)} · P90 ${programme.work_days_p90.toFixed(0)}`}
+              note={`${programme.work_days_source === "site_groups" ? "checked Site groups" : "BQ productivity band"} · P10 ${programme.work_days_p10.toFixed(0)} · P90 ${programme.work_days_p90.toFixed(0)}`}
               strong
             />
             <Figure
-              label="rigs"
-              value={String(programme.rigs_required)}
-              note={`${programme.rigs_exact.toFixed(2)} exact · ${spread.gfts_required} GFT(s) at 1 per ${spread.gft_ratio}`}
+              label="selected rigs"
+              value={String(programme.selected_rigs)}
+              note={`floor ${programme.rigs_required} · ${programme.rigs_exact.toFixed(2)} exact · ${spread.gfts_required} GFT(s)`}
+            />
+            <Figure
+              label="mobilisations"
+              value={String(programme.selected_mobilisations)}
+              note={`${programme.selected_duration_work_days.toFixed(1)} work-days · ${programme.selected_duration_calendar_days.toFixed(1)} calendar-days`}
             />
             <Figure
               label="site teams"
@@ -187,6 +217,13 @@ export function Costing({
               note={buildup.markup_steps.map((s) => s.label.toLowerCase()).join(" · ")}
             />
           </div>
+
+          <ProgrammeDecision
+            data={data}
+            setId={setId}
+            onChanged={load}
+            onError={onError}
+          />
 
           <div className="mt-3 space-y-1.5">
             {data.checks.map((check) => (
@@ -337,6 +374,222 @@ export function Costing({
         <Ask setId={setId} onError={onError} onRecorded={load} />
 
         <Conditions setId={setId} onChanged={load} onError={onError} />
+      </div>
+    </div>
+  );
+}
+
+function isStoredProgrammeChoice(
+  value: CostingResponse["programme_choice"]["stored"],
+): value is StoredProgrammeChoice {
+  return Boolean(value && typeof value === "object" && "rigs" in value && "basis" in value);
+}
+
+function ProgrammeDecision({
+  data,
+  setId,
+  onChanged,
+  onError,
+}: {
+  data: CostingResponse;
+  setId: string;
+  onChanged: () => Promise<void>;
+  onError: (msg: string) => void;
+}) {
+  const stored = isStoredProgrammeChoice(data.programme_choice.stored)
+    ? data.programme_choice.stored
+    : null;
+  const initialSource = stored?.work_days_source ?? "band";
+  const initialCurve = data.programme_sources[initialSource]?.optimiser ?? data.optimiser;
+  const initialRigs = stored?.rigs ?? initialCurve.proposal_n ?? Math.max(1, initialCurve.floor_n);
+  const [source, setSource] = useState<"band" | "site_groups">(initialSource);
+  const [rigs, setRigs] = useState(initialRigs);
+  const [mobilisations, setMobilisations] = useState(stored?.mobilisations ?? initialRigs);
+  const [basis, setBasis] = useState(stored?.basis ?? "");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const nextStored = isStoredProgrammeChoice(data.programme_choice.stored)
+      ? data.programme_choice.stored
+      : null;
+    const nextSource = nextStored?.work_days_source ?? "band";
+    const nextCurve = data.programme_sources[nextSource]?.optimiser ?? data.optimiser;
+    const nextRigs = nextStored?.rigs ?? nextCurve.proposal_n ?? Math.max(1, nextCurve.floor_n);
+    setSource(nextSource);
+    setRigs(nextRigs);
+    setMobilisations(nextStored?.mobilisations ?? nextRigs);
+    setBasis(nextStored?.basis ?? "");
+  }, [data]);
+
+  const sourceView = data.programme_sources[source];
+  const curve = sourceView?.optimiser ?? data.optimiser;
+  const programme = sourceView?.programme ?? data.programme;
+  const option = curve.options.find((row) => row.n === rigs) ?? null;
+  const adjustedOptionCost = option
+    ? option.total_cost - option.mob_cost + curve.mob_per_rig * mobilisations
+    : null;
+  const siteAvailable = Boolean(
+    data.programme_sources.site_groups?.available_for_confirmation,
+  );
+  const cannotConfirm =
+    !sourceView?.available_for_confirmation
+      ? "Complete and confirm the current Site/map production groups first."
+      : !option?.feasible
+        ? option?.note || "This rig count does not fit the contract period."
+        : basis.trim().length < 3
+          ? "Record why this programme is appropriate."
+          : "";
+
+  const chooseSource = (next: "band" | "site_groups") => {
+    setSource(next);
+    const nextCurve = data.programme_sources[next]?.optimiser;
+    const nextRigs = nextCurve?.proposal_n ?? Math.max(1, nextCurve?.floor_n ?? 1);
+    setRigs(nextRigs);
+    setMobilisations(nextRigs);
+  };
+
+  return (
+    <div className="mt-3 rounded-cb-card border border-cb-border bg-cb-page p-3">
+      <div className="flex flex-wrap items-start gap-3">
+        <div className="min-w-[220px] flex-1">
+          <div className="font-cb-sans text-[12px] font-semibold text-cb-ink-text">
+            Execution programme — human confirmation
+          </div>
+          <p className="mt-0.5 max-w-2xl font-cb-sans text-[10.5px] leading-[1.55] text-cb-muted">
+            Compare the BQ productivity band with the checked Site groups, then choose the rigs and
+            actual mobilisations. This choice drives duration, Site team and GFT days,
+            mobilisation build-up, item rates, and the final BQ.
+          </p>
+        </div>
+        <span
+          className={cx(
+            "rounded-cb-chip px-2 py-1 font-cb-mono text-[10px] font-semibold",
+            data.programme_choice.current
+              ? "bg-cb-ok-tint text-cb-ok-dark"
+              : "bg-cb-selected text-cb-amber",
+          )}
+        >
+          {data.programme_choice.current ? "CONFIRMED · CURRENT" : "PROVISIONAL"}
+        </span>
+      </div>
+
+      {!data.programme_choice.current && data.programme_choice.blockers.length > 0 && (
+        <div className="mt-2 rounded-cb-card bg-cb-selected px-3 py-2 text-[10.5px] leading-[1.5] text-cb-body">
+          {data.programme_choice.blockers.map((message) => (
+            <p key={message}>• {message}</p>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-3 grid gap-3 md:grid-cols-[1.25fr_0.65fr_0.65fr]">
+        <label className="font-cb-sans text-[10px] font-semibold text-cb-muted">
+          PRODUCTIVE-DAY BASIS
+          <select
+            value={source}
+            onChange={(event) => chooseSource(event.target.value as "band" | "site_groups")}
+            className="mt-1 w-full rounded-cb-chip border border-cb-border-strong bg-white px-2 py-2 text-[11px] font-normal text-cb-ink-text"
+          >
+            <option value="band">BQ productivity band · {data.programme.band_work_days.toFixed(1)} rig-days</option>
+            <option value="site_groups" disabled={!siteAvailable}>
+              {siteAvailable
+                ? `Checked Site groups · ${data.programme_sources.site_groups?.programme.work_days.toFixed(1)} rig-days`
+                : "Checked Site groups · not ready"}
+            </option>
+          </select>
+        </label>
+        <label className="font-cb-sans text-[10px] font-semibold text-cb-muted">
+          RIGS
+          <select
+            value={rigs}
+            onChange={(event) => setRigs(Number(event.target.value))}
+            className="mt-1 w-full rounded-cb-chip border border-cb-border-strong bg-white px-2 py-2 text-[11px] font-normal text-cb-ink-text"
+          >
+            {curve.options.map((row) => (
+              <option key={row.n} value={row.n} disabled={!row.feasible}>
+                {row.n} · {row.duration_work_days.toFixed(1)} days{row.proposed ? " · proposed" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="font-cb-sans text-[10px] font-semibold text-cb-muted">
+          MOBILISATIONS
+          <input
+            type="number"
+            min={0}
+            max={100}
+            value={mobilisations}
+            onChange={(event) => setMobilisations(Math.max(0, Number(event.target.value) || 0))}
+            className="mt-1 w-full rounded-cb-chip border border-cb-border-strong bg-white px-2 py-2 text-[11px] font-normal text-cb-ink-text"
+          />
+        </label>
+      </div>
+
+      <div className="mt-3 grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(145px,1fr))]">
+        <Figure label="productive rig-days" value={programme.work_days.toFixed(1)} note={source === "site_groups" ? "from checked groups" : "from BQ band"} />
+        <Figure label="duration" value={`${(option?.duration_work_days ?? 0).toFixed(1)} days`} note={`${(option?.duration_calendar_days ?? 0).toFixed(1)} calendar-days`} />
+        <Figure label="GFTs" value={String(option?.gfts ?? 0)} note={`1 per ${curve.gft_ratio} rigs`} />
+        <Figure label="option cost" value={money(adjustedOptionCost ?? 0)} note={`${mobilisations} mobilisation(s)`} />
+      </div>
+
+      <label className="mt-3 block font-cb-sans text-[10px] font-semibold text-cb-muted">
+        WHY THIS PROGRAMME
+        <textarea
+          rows={2}
+          value={basis}
+          onChange={(event) => setBasis(event.target.value)}
+          placeholder="Example: three concurrent spreads fit the contract and reflect the confirmed hillside/access groups."
+          className="mt-1 w-full resize-y rounded-cb-chip border border-cb-border-strong bg-white px-2 py-2 text-[11px] font-normal leading-[1.5] text-cb-ink-text"
+        />
+      </label>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button
+          variant="brass"
+          disabled={saving}
+          disabledReason={cannotConfirm}
+          onClick={async () => {
+            setSaving(true);
+            try {
+              await api.setProgrammeChoice(setId, {
+                rigs,
+                mobilisations,
+                work_days_source: source,
+                basis: basis.trim(),
+              });
+              await onChanged();
+            } catch (error) {
+              onError(error instanceof Error ? error.message : String(error));
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          {saving ? "Confirming…" : data.programme_choice.current ? "Update programme" : "Confirm programme"}
+        </Button>
+        {stored && (
+          <Button
+            variant="ghost"
+            disabled={saving}
+            onClick={async () => {
+              setSaving(true);
+              try {
+                await api.clearProgrammeChoice(setId);
+                await onChanged();
+              } catch (error) {
+                onError(error instanceof Error ? error.message : String(error));
+              } finally {
+                setSaving(false);
+              }
+            }}
+          >
+            Clear confirmation
+          </Button>
+        )}
+        {stored?.confirmed_by && (
+          <span className="font-cb-mono text-[10px] text-cb-faint">
+            {stored.confirmed_by} · {new Date(stored.confirmed_at).toLocaleString()}
+          </span>
+        )}
       </div>
     </div>
   );

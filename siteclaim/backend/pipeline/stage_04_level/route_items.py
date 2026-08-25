@@ -88,6 +88,8 @@ class CanonicalItem:
     description: str
     section: str
     package_key: Optional[str]
+    qty: Optional[float]
+    unit: str
 
 
 def build_canonical_items(scope: ScopePackages) -> list[CanonicalItem]:
@@ -104,6 +106,8 @@ def build_canonical_items(scope: ScopePackages) -> list[CanonicalItem]:
                 description=it.description or "",
                 section=section,
                 package_key=units.get((pkg.trade, section)),  # routed unit; None -> no unit -> extra
+                qty=it.qty,
+                unit=it.unit or "",
             ))
     return items
 

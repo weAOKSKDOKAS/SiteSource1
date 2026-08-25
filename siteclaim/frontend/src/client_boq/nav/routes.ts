@@ -22,6 +22,7 @@ export type ShelfFilter = "desk" | "archived" | "awaiting";
 // is derived now rather than after someone loses a link.
 const SCREENS = [
   "criteria",
+  "company",
   "rates",
   "costing",
   "outputs",

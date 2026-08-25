@@ -211,7 +211,7 @@ function ConditionCard({
               onClick={() => onDecide("")}
               className="cb-press font-cb-sans text-[10px] text-cb-muted underline underline-offset-2"
             >
-              undo the decision
+              {row.status === "confirmed" ? "undo & restore the previous value" : "back to undecided"}
             </button>
           </>
         ) : mapped ? (
@@ -254,10 +254,10 @@ function ConditionCard({
         ) : null}
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || row.status === "confirmed"}
           title={
-            row.applied_value !== null
-              ? "Removing the condition does NOT revert the number it set — that is the model's now. Change it on the register."
+            row.status === "confirmed"
+              ? "Undo the confirmed change first. SiteSource will restore its recorded previous value only if no later edit changed the same input."
               : "This condition has written nothing."
           }
           onClick={() => void onDelete()}

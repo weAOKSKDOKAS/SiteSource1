@@ -50,7 +50,7 @@ const CHECK_LABEL: Record<RegisterSource, string> = {
   cashflow: "Cash flow",
 };
 
-const DECIDED = new Set(["confirmed", "dismissed"]);
+const DECIDED = new Set(["confirmed", "dismissed", "query"]);
 
 type SortMode = "register" | "page" | "status";
 
@@ -117,17 +117,16 @@ export function RegisterTab({
     TAB_FOR_JOB[job.kind] === "register";
   // Everything that used to gate on `busy` gates on this instead.
   const running = busy || jobRunning;
-  /** Read the specification tree as well. Off by default — on a real government pack that is ~150
-   *  of 206 parts, mostly appendices (borehole logs, test schedules) that carry no contractual
-   *  position, and reading them is most of a long run. It is a DEFERRAL, not an exclusion: the
-   *  parts are named in the run's notes and this brings them back. */
-  const [includeSpecs, setIncludeSpecs] = useState(false);
+  /** A complete review reads the specification tree: methodology, temporary works and drawings can
+   *  change the price even when they are not conditions of contract. Turning this off is a visible
+   *  partial-review choice, and the run names every deferred part. */
+  const [includeSpecs, setIncludeSpecs] = useState(true);
   /** The finished run's notes — chiefly which parts it did not read, and why. */
   const [runNotes, setRunNotes] = useState<string[]>([]);
   const panes = usePanes("register", 224, 520, railOpen);
 
-  // The acceptable-terms library, so a row can say what `PS-01` actually means. Loaded once per
-  // set; it is a small static file behind the endpoint.
+  // Current library is a legacy fallback. A real register carries the exact snapshot used by its
+  // run, so editing Criteria tomorrow cannot rewrite what yesterday's finding meant.
   useEffect(() => {
     api
       .criteria()
@@ -135,10 +134,12 @@ export function RegisterTab({
       .catch(() => setCriteriaRows([]));
   }, []);
 
-  const criteria = useMemo(
-    () => new Map(criteriaRows.map((c) => [c.id, c])),
-    [criteriaRows],
-  );
+  const criteria = useMemo(() => {
+    const source = register?.criteria_snapshot?.length
+      ? register.criteria_snapshot
+      : criteriaRows;
+    return new Map(source.map((c) => [c.id, c]));
+  }, [criteriaRows, register?.criteria_snapshot]);
 
   useEffect(() => {
     if (!data.setId) return;
@@ -221,7 +222,8 @@ export function RegisterTab({
   const open = items.filter((i) => !DECIDED.has(i.status));
   const confirmed = items.filter((i) => i.status === "confirmed");
   const dismissed = items.filter((i) => i.status === "dismissed");
-  const decided = confirmed.length + dismissed.length;
+  const queried = items.filter((i) => i.status === "query");
+  const decided = confirmed.length + dismissed.length + queried.length;
 
   const shown = useMemo(() => {
     let out = items;
@@ -489,11 +491,8 @@ export function RegisterTab({
               <Button variant="brass" onClick={runReview} disabled={running}>
                 Run the review
               </Button>
-              {/* The skip, made visible and reversible at the point of decision — not a constant
-                  buried in the engine. A departure register concerns the conditions of contract;
-                  on a real government pack the specification tree is most of the set and mostly
-                  appendices. Naming the choice here, before the run, is the difference between a
-                  deferral the operator made and an exclusion the code made for them. */}
+              {/* A complete run is checked by default. The switch remains so an operator can make a
+                  deliberate, visibly partial pass when turnaround matters. */}
               <label className="flex items-center gap-1.5 font-cb-sans text-[10px] text-cb-muted">
                 <input
                   type="checkbox"
@@ -502,7 +501,7 @@ export function RegisterTab({
                   disabled={running}
                   className="accent-[#BD9A5F]"
                 />
-                Read the specifications too — slower, and mostly appendices
+                Include specifications, schedules and drawings (complete review)
               </label>
             </div>
           ) : (
@@ -926,34 +925,37 @@ export function RegisterTab({
             />
           ))}
 
-          {/* Outside the verdict queue on purpose. These are the two things reviewers misread,
-              so each explains itself in one sentence rather than sitting there as a number. */}
+          {/* Coverage context outside the queue; unanswered criteria themselves also appear above
+              and need a human position before the register can close. */}
           <div className="space-y-2 p-4">
-            <SectionLabel>NO VERDICT NEEDED — READ AND MOVE ON</SectionLabel>
+            <SectionLabel>REVIEW COVERAGE</SectionLabel>
 
             <div className="rounded-cb-card border border-dashed border-cb-border-strong bg-white p-[12px_13px]">
               <div className="font-cb-sans text-[12px] font-semibold text-cb-ink-text">
                 {register.unresolved.count} criteria unanswered
               </div>
               <p className="mt-1 font-cb-serif text-[11.5px] leading-[1.55] text-cb-body">
-                Of the ones we check for, {register.unresolved.count} are not addressed anywhere in
-                the documents. What the contract is silent about. There is nothing to decide —
-                silence is the risk: no liability cap written at all is worse than a bad one.
+                Of the positions in the criteria library, {register.unresolved.count} are not
+                addressed anywhere in the documents. Silence is itself a risk, so each appears in
+                the verdict queue above: accept it, press it as a departure, or ask the client.
               </p>
             </div>
 
             {register.cashflow && (
               <div className="rounded-cb-card border border-dashed border-cb-border-strong bg-white p-[12px_13px]">
                 <div className="font-cb-sans text-[12px] font-semibold text-cb-ink-text">
-                  Cash position ·{" "}
-                  {register.cashflow.negative_periods.length} of{" "}
-                  {register.cashflow.points.length} periods negative
+                  {register.cashflow.points.length
+                    ? `Cash position · ${register.cashflow.negative_periods.length} of ${register.cashflow.points.length} periods negative`
+                    : "Cash position · waiting for real inputs"}
                 </div>
                 <p className="mt-1 font-cb-serif text-[11.5px] leading-[1.55] text-cb-body">
-                  What the payment terms cost you in funding, not what the work costs. Peak{" "}
-                  {money(register.cashflow.working_capital_peak)}. Deterministic arithmetic on the
-                  payment clauses — no model involved.
+                  {register.cashflow.working_capital_peak == null
+                    ? register.cashflow.findings[0]
+                    : <>What the payment terms cost you in funding, not what the work costs. Peak{" "}
+                        {money(register.cashflow.working_capital_peak)}. Deterministic arithmetic on
+                        approved inputs — no model involved.</>}
                 </p>
+                {register.cashflow.points.length > 0 && (
                 <div className="mt-2 flex h-[52px] items-end gap-[5px] border-b border-cb-border-strong">
                   {register.cashflow.points.map((p, i) => {
                     const peak =
@@ -978,6 +980,7 @@ export function RegisterTab({
                     );
                   })}
                 </div>
+                )}
               </div>
             )}
           </div>
@@ -995,10 +998,14 @@ export function RegisterTab({
                 style={{ width: `${items.length ? (dismissed.length / items.length) * 100 : 0}%` }}
                 className="bg-cb-amber transition-[width] duration-200 ease-out"
               />
+              <div
+                style={{ width: `${items.length ? (queried.length / items.length) * 100 : 0}%` }}
+                className="bg-cb-blue transition-[width] duration-200 ease-out"
+              />
             </div>
             <p className="mt-1.5 font-cb-sans text-[10px] text-cb-dim">
               {decided} of {items.length} decided · {confirmed.length} confirmed ·{" "}
-              {dismissed.length} negotiated
+              {dismissed.length} accepted · {queried.length} queried
             </p>
           </div>
           {data.gates.review ? (
@@ -1012,9 +1019,9 @@ export function RegisterTab({
                 Closing injects the {confirmed.length} confirmed position
                 {confirmed.length === 1 ? "" : "s"} into the scope and Appendix A. Verdicts can
                 still be changed here afterwards — closing is what lets scope and routing proceed.
-                {open.length > 0 && ` ${open.length} line${open.length === 1 ? "" : "s"} still without a verdict will close as-is.`}
+                {open.length > 0 && ` Decide the remaining ${open.length} line${open.length === 1 ? "" : "s"} first.`}
               </p>
-              <Button variant="brass" onClick={closeRegister} disabled={busy}>
+              <Button variant="brass" onClick={closeRegister} disabled={busy || open.length > 0}>
                 Close register &amp; unlock scope
               </Button>
             </div>

@@ -159,6 +159,14 @@ class TestTheGuardReachesTheChecksSurface:
                 "/client-boq/boq/import", data={"set_id": SET},
                 files={"file": (path.name, fh.read(), "application/vnd.ms-excel")},
             ).status_code == 200
+        schedule = client.post(
+            "/client-boq/site/schedule", headers={"X-CBOQ-Actor": "SW"},
+            json={"set_id": SET, "confirm": True, "schedule": {
+                "set_id": SET,
+                "stations": [{"station": "A1", "soil_m": 20.0, "length_m": 20.0}],
+            }},
+        )
+        assert schedule.status_code == 200, schedule.text
         assert client.post(
             "/client-boq/site/group", headers={"X-CBOQ-Actor": "SW"},
             json={"set_id": SET, "group_id": "hillside",

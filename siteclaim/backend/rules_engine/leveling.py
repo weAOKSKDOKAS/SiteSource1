@@ -21,13 +21,14 @@ exists to extend them, so a rate-only line is never forced through ``qty x rate`
   recorded, never treated as zero, never silently filled;
 * a **stated exclusion** is a flagged, non-comparable item — recorded, never used to
   silently lower the price;
+* ``evaluated_total`` extends returned rates over the tender/client quantities;
 * ``normalized_total`` puts every bid on the **same scope basis**: it starts from
-  ``corrected_total`` and adds, for each scope gap, the peer median price of that item
+  ``evaluated_total`` and adds, for each scope gap, the peer median price of that item
   across the other bids that did price it — so a bid that left scope out is compared
   like-for-like. Scope differences are surfaced, never absorbed.
 
-``claimed_total`` (the bidder's own total, on :class:`BidReply`) is recorded upstream but
-never used for ranking — only ``corrected_total`` is.
+``claimed_total`` (the bidder's own total, on :class:`BidReply`) is recorded upstream but never
+used for ranking. Ranking uses ``normalized_total``; final pricing uses the awarded item rates.
 """
 
 from __future__ import annotations
@@ -78,6 +79,7 @@ def level_reply(
     peer_reference: dict[str, float] | None = None,
     *,
     unpriced_scope: list[tuple[str, str, float]] | None = None,
+    tender_basis: dict[str, tuple[str, Optional[float], str]] | None = None,
 ) -> LevelledBid:
     """Level one :class:`BidReply` into a :class:`LevelledBid` (pure, deterministic).
 
@@ -93,14 +95,40 @@ def level_reply(
     scope_gaps: list[str] = []
     gap_item_refs: list[str] = []
     corrected_total = 0.0
+    evaluated_total = 0.0
+    tender_basis = tender_basis or {}
 
     for line in reply.line_items:
         amount = computable_amount(line)
+        canonical_ref, tender_qty, tender_unit = tender_basis.get(
+            line.item_ref, (line.item_ref, None, line.unit or "")
+        )
+        # With a canonical tender scope, extend the RETURNED RATE over the CLIENT'S quantity.  The
+        # bidder's quantity is never allowed to move the evaluated total.  A lump-sum line has no
+        # tender quantity, so its stated amount remains the only honest monetary signal.
+        if tender_basis:
+            if line.rate is not None and tender_qty is not None:
+                evaluated_amount = round(tender_qty * line.rate, 2)
+            elif tender_qty is None:
+                # A genuine rate-only Schedule has no client quantity to extend.  Preserve the
+                # recomputed/stated amount when one exists; otherwise it remains a rate-only
+                # comparison.  We only replace a bidder quantity when the tender supplies one.
+                evaluated_amount = amount
+            elif line.rate is None and line.amount is not None:
+                evaluated_amount = round(line.amount, 2)
+            else:
+                evaluated_amount = None
+        else:
+            evaluated_amount = amount
         # The rate comparison is the foundation and is recorded for every line, whether or
         # not it has a quantity; the amount is only shown where it is computable.
         item_rates.append(ItemRate(
-            item_ref=line.item_ref, description=line.description,
-            unit=line.unit, rate=line.rate, amount=amount,
+            item_ref=line.item_ref, canonical_ref=canonical_ref,
+            description=line.description, unit=tender_unit or line.unit, rate=line.rate,
+            amount=amount, tender_qty=tender_qty, returned_qty=line.qty,
+            evaluated_amount=evaluated_amount,
+            quantity_variance=(round(line.qty - tender_qty, 6)
+                               if line.qty is not None and tender_qty is not None else None),
         ))
 
         if line.rate is None and line.amount is None:
@@ -127,6 +155,8 @@ def level_reply(
         # The total sums computable amounts only; a rate-only line adds nothing to it.
         if amount is not None:
             corrected_total += amount
+        if evaluated_amount is not None:
+            evaluated_total += evaluated_amount
 
     # Common-scope basis: canonical items of this unit the firm never returned are gaps too — listed
     # so partial coverage is visible, and valued at the peer price so bids compare like-for-like.
@@ -136,7 +166,8 @@ def level_reply(
         normalized_extra += peer_value
 
     corrected_total = round(corrected_total, 2)
-    normalized_total = round(corrected_total + normalized_extra, 2)
+    evaluated_total = round(evaluated_total, 2)
+    normalized_total = round(evaluated_total + normalized_extra, 2)
 
     return LevelledBid(
         firm_id=reply.firm_id,
@@ -144,6 +175,7 @@ def level_reply(
         trade=reply.trade,
         normalized_total=normalized_total,
         corrected_total=corrected_total,
+        evaluated_total=evaluated_total,
         item_rates=item_rates,
         arithmetic_findings=findings,
         exclusions=list(reply.exclusions),  # flagged, non-comparable; never lowers the price

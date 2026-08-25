@@ -24,10 +24,14 @@ import type {
   BridgeSplitResponse,
   BridgeSubmissionRecord,
   BridgeSubmissionState,
+  FinalPriceRevision,
+  FinalPricingState,
+  SubmissionDraftRecord,
   CitationsResponse,
   Coverage,
   CriteriaResponse,
   CompanySettings,
+  CompanyProfile,
   CriterionRow,
   DispatchDraftsResponse,
   DispatchSet,
@@ -118,6 +122,7 @@ import type {
   TenderReplies,
   VarianceReasonSuggestions,
   VarianceRecord,
+  WebsiteProfileDraft,
 } from "./types";
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "http://localhost:8000";
@@ -328,6 +333,24 @@ export const api = {
 
   // --- the costing engine ---------------------------------------------------
   costing: (setId: string) => get<CostingResponse>(`/costing/${setId}`),
+  /** Confirm the execution basis selected after comparing the BQ programme and checked Site
+   * groups. This is the decision actual duration, supervision and mobilisation costing follow. */
+  setProgrammeChoice: (
+    setId: string,
+    body: {
+      rigs: number;
+      mobilisations: number;
+      work_days_source: "band" | "site_groups";
+      basis: string;
+    },
+  ) => post<{ programme_choice: CostingResponse["programme_choice"]; priced_total: number }>(
+    "/costing/programme-choice",
+    { set_id: setId, ...body },
+  ),
+  clearProgrammeChoice: (setId: string) =>
+    del<{ programme_choice: CostingResponse["programme_choice"]; note: string }>(
+      `/costing/${setId}/programme-choice`,
+    ),
   /** Point one item at what should price it — a build-up, a lab rate, or a site resource.
    *  All three empty clears the override and puts the app's own proposal back. */
   setItemBasis: (
@@ -559,12 +582,23 @@ export const api = {
     get<{ set_id: string; count: number; names: string[]; waiting_on: string }>(
       `/site/${setId}/drawings`,
     ),
-  /** The writer that existed from the beginning and that nothing in this app ever called. */
-  saveStationSchedule: (setId: string, schedule: StationScheduleShape, sourceSheet = "") =>
-    post<{ set_id: string; usable: boolean; problems: string[] }>("/site/schedule", {
+  /** Save a machine/typed reading as a draft, or explicitly confirm the exact reading. */
+  saveStationSchedule: (
+    setId: string,
+    schedule: StationScheduleShape,
+    sourceSheet = "",
+    confirm = false,
+  ) =>
+    post<{
+      set_id: string;
+      usable: boolean;
+      problems: string[];
+      meta: { confirmed_by: string; confirmed_at: string | null; source_sheet: string };
+    }>("/site/schedule", {
       set_id: setId,
       schedule,
       source_sheet: sourceSheet,
+      confirm,
     }),
   derived: (setId: string) => get<DerivedResponse>(`/site/${setId}/derived`),
   holeGroups: (setId: string) => get<GroupsResponse>(`/site/${setId}/groups`),
@@ -634,6 +668,11 @@ export const api = {
 
   // --- app-wide settings (the AI model) -------------------------------------
   settings: () => get<LLMSettingsResponse>("/settings"),
+  companyProfile: () => get<CompanyProfile>("/company-profile"),
+  saveCompanyProfile: (profile: CompanyProfile) =>
+    put<CompanyProfile>("/company-profile", profile),
+  draftCompanyProfile: (websiteUrl: string) =>
+    post<WebsiteProfileDraft>("/company-profile/website-draft", { website_url: websiteUrl }),
   saveSettings: (body: {
     provider: string;
     provider_ingest?: string;
@@ -760,11 +799,10 @@ export const api = {
     }>(`/ingest/${setId}/locate`, { quote, prefer_part_id: preferPartId ?? "" }),
 
   // --- review --------------------------------------------------------------
-  /** `includeSpecifications` reads the specification tree too. Off by default: on a real
-   *  government pack that category is most of the set and is mostly appendices — borehole logs,
-   *  test schedules — which carry no contractual position. The deferred parts are named in the
-   *  run's notes rather than dropped, so this is a reversible choice, not a silent exclusion. */
-  runReview(setId: string, projectName: string, includeSpecifications = false): Promise<JobState> {
+  /** `includeSpecifications` defaults on because specifications, schedules and drawings can alter
+   *  scope, methodology and mobilisation. Turning it off is an explicit partial run; deferred
+   *  files are named in the run notes rather than silently excluded. */
+  runReview(setId: string, projectName: string, includeSpecifications = true): Promise<JobState> {
     const form = new FormData();
     form.append("project_name", projectName);
     form.append("set_id", setId);
@@ -979,16 +1017,18 @@ export const api = {
     ): Promise<BridgeSplitResponse | null> {
       const first = await api.bridge.runSplit(setId);
       if ("scope" in first) return first as BridgeSplitResponse;   // DEMO answered inline
-      let job = first as JobState;
+      const job = first as JobState;
       onJob?.(job);
-      while (job.job_id && (job.status === "queued" || job.status === "running")) {
-        await new Promise((r) => setTimeout(r, 1500));
-        job = await api.ingestStatus(job.job_id);
-        onJob?.(job);
+      if (!job.job_id || (job.status !== "queued" && job.status !== "running")) {
+        if (job.status === "cancelled") return null;
+        if (job.status === "error") throw new Error(job.error || "The scope split failed.");
+        return (job.result ?? null) as BridgeSplitResponse | null;
       }
-      if (job.status === "cancelled") return null;
-      if (job.status === "error") throw new Error(job.error || "The scope split failed.");
-      return (job.result ?? null) as BridgeSplitResponse | null;
+      // Join the one shared poll lane. Navigation/remount can now adopt this id without creating
+      // a second timer chain that races the first one into the shell's progress slot.
+      const done = await pollJob(api.ingestStatus, job.job_id, onJob);
+      if (done.status === "cancelled") return null;
+      return (done.result ?? null) as BridgeSplitResponse | null;
     },
 
     /** The persisted split. 404 before it has been run. */
@@ -1025,8 +1065,10 @@ export const api = {
      *  (400 otherwise). The verdict is the human's — recorded, nothing else. */
     finalApproval: (
       setId: string, verdict: "approve" | "revise", rationale = "", approvedBy?: string,
+      priceRevisionId = "",
     ) => bpost<BridgeFinalApproval>(`${setPath(setId)}/final-approval`, {
-      verdict, rationale, ...(approvedBy ? { approved_by: approvedBy } : {}),
+      verdict, rationale, price_revision_id: priceRevisionId,
+      ...(approvedBy ? { approved_by: approvedBy } : {}),
     }),
 
     /** Freeze the offer and record the submission. 409 (naming the missing approval) unless a
@@ -1039,11 +1081,30 @@ export const api = {
     // --- the award + the combined tender total (node 43) ---
     /** Record which firm won a sublet package, at the levelled total of the return the human
      *  chose. 400 for a self-perform package — the double-count front door. */
-    award: (setId: string, packageKey: string, firmId: string, firmName: string,
-            total: number | null) =>
+    award: (setId: string, packageKey: string, firmId: string,
+            comparisonFingerprint = "") =>
       bpost<BridgeAward>(`${setPath(setId)}/award`, {
-        package_key: packageKey, firm_id: firmId, firm_name: firmName, total,
+        package_key: packageKey, firm_id: firmId,
+        comparison_fingerprint: comparisonFingerprint,
       }),
+
+    finalPricing: (setId: string) =>
+      bget<FinalPricingState>(`${setPath(setId)}/final-pricing`),
+    buildFinalPricing: (setId: string, createdBy?: string) =>
+      bpost<FinalPriceRevision>(`${setPath(setId)}/final-pricing/build`, {
+        ...(createdBy ? { created_by: createdBy } : {}),
+      }),
+    finalPricingWorkbookUrl: (
+      setId: string, revisionId: string, audience: "client" | "internal" = "client",
+    ) => `${BRIDGE}${setPath(setId)}/final-pricing/${encodeURIComponent(revisionId)}`
+      + `/workbook.xlsx?audience=${audience}`,
+    finalOfferUrl: (setId: string, revisionId: string) =>
+      `${BRIDGE}${setPath(setId)}/final-pricing/${encodeURIComponent(revisionId)}/offer.md`,
+    createSubmissionDraft: (
+      setId: string, priceRevisionId: string, to: string, subject = "", body = "",
+    ) => bpost<SubmissionDraftRecord>(`${setPath(setId)}/submission/draft`, {
+      price_revision_id: priceRevisionId, to, subject, body,
+    }),
 
     /** Withdraw an award (skip pressed, or re-levelling). Idempotent. */
     clearAward: (setId: string, packageKey: string) =>
@@ -1154,9 +1215,20 @@ export const api = {
     /** Assemble the relevant-only attachments and create ONE Gmail DRAFT per firm. Never a send:
      *  the operator reviews and sends from Gmail. A Gmail failure comes back as partial success. */
     dispatchDrafts: (body: unknown) => rpost<DispatchDraftsResponse>("/dispatch/drafts", body),
+    /** Recover the last reviewed text from the durable local outbox after a refresh. */
+    preparedDrafts: (setId: string) => rget<{
+      set_id: string;
+      drafts: { firm_id: string; trade: string; subject: string; body: string; status: string }[];
+    }>(`/dispatch/prepared/${encodeURIComponent(setId)}`),
     /** The per-section relevant-document plan, previewed before anything is drafted. */
-    dispatchPlan: (scope: unknown, approvals: Record<string, string[]>, projectName: string) =>
+    dispatchPlan: (
+      setId: string,
+      scope: unknown,
+      approvals: Record<string, string[]>,
+      projectName: string,
+    ) =>
       rpost<SectionPlan[]>("/dispatch/plan", {
+        set_id: setId,
         scope,
         approvals,
         project_name: projectName,
@@ -1207,7 +1279,13 @@ export const api = {
     /** The human gate: take a firm's reply out of the comparison for one unit. The reply is KEPT
      *  as history server-side — never deleted — and the comparison is re-levelled without it. */
     withdrawReply: (slug: string, firmId: string, packageKey: string) =>
-      rpost<{ withdrawn: boolean; firm_id: string; package_key: string; reply_count: number }>(
+      rpost<{
+        withdrawn: boolean;
+        firm_id: string;
+        package_key: string;
+        reply_count: number;
+        levelled: LevelledBid[];
+      }>(
         `/tender/${encodeURIComponent(slug)}/replies/withdraw`,
         { firm_id: firmId, package_key: packageKey },
       ),

@@ -159,12 +159,16 @@ class TestInheritingIntoAGroup:
         assert filled.decay == pytest.approx(0.06)
         assert sources["decay"].value == pytest.approx(6.0), "the chip shows percent, not 0.06"
 
-    def test_inheriting_makes_an_untouched_group_priceable(self):
+    def test_inheriting_fills_production_but_not_human_access_decisions(self):
         # `ready()` reads 0.0 as "not yet decided", which is right on the Site screen and useless to
         # the engine. Inheritance is what closes that gap without anybody typing a number.
         group = HoleGroup(label="g", stations=["a"], access_class="A", soil_m=100.0, rock_m=20.0)
         assert "soil output (m/day)" in group.ready()
-        assert apply_to_group(group, default_book())[0].ready() == []
+        filled = apply_to_group(group, default_book())[0]
+        assert filled.soil_output > 0 and filled.rock_output > 0
+        assert filled.ready() == [
+            "how the spread reaches the holes", "basis for the production/access decisions"
+        ]
 
     def test_the_source_map_is_keyed_by_the_field_the_screen_shows(self):
         _, sources = apply_to_group(HoleGroup(label="g"), default_book())

@@ -26,6 +26,7 @@ import { ProfilePicker } from "./profile/ProfilePicker";
 import { CommandSearch } from "./search/CommandSearch";
 import { Benchmarks } from "./screens/Benchmarks";
 import { CriteriaLibrary } from "./screens/CriteriaLibrary";
+import { CompanyCapabilities } from "./screens/CompanyCapabilities";
 import { NotDesigned } from "./screens/NotDesigned";
 import { Outputs } from "./screens/Outputs";
 import { Projects } from "./screens/Projects";
@@ -125,6 +126,7 @@ const EMPTY_GATES: GateStates = { manifest: false, review: false, scope: false }
  *  hand-maintained-copy trap `routes.ts` warns about, one level up. */
 const SCREEN_TITLES: Record<ScreenId | NotDesignedId, string> = {
   criteria: "Criteria library",
+  company: "Company capabilities",
   rates: "Pricing & rates",
   costing: "Costing model",
   outputs: "Outputs and norms",
@@ -228,6 +230,8 @@ export default function ClientBoqApp() {
       open("register", "Open the register", "Each finding needs a verdict before anything downstream runs.");
     } else if (state.kind === "scope") {
       open("scope", "Open the scope", "The scope is drafted. Freezing it is yours.");
+    } else if (state.kind === "scope_split") {
+      open("route", "Review the package split", "The priced bill is split. Routing each package is yours.");
     } else if (state.kind === "estimate") {
       open("offer", "Open the offer letter", "The price is built. The letter draws on it.");
     }
@@ -649,6 +653,8 @@ export default function ClientBoqApp() {
         ) : surface.kind === "screen" ? (
           surface.screen === "criteria" ? (
             <CriteriaLibrary criteria={criteria} onChanged={() => void loadCriteria()} onError={setError} />
+          ) : surface.screen === "company" ? (
+            <CompanyCapabilities demoMode={demoMode} onError={setError} />
           ) : surface.screen === "rates" ? (
             <RatesScreen onError={setError} />
           ) : surface.screen === "costing" ? (
@@ -914,7 +920,9 @@ function SetView({
       },
       submission,
       closeout,
-      bidVerdict: bidBrief?.decision?.verdict ?? "",
+      // An old BID is history, not the current workflow state. The Bid tab explains why it is
+      // stale; the step strip must not unlock downstream by displaying it as current.
+      bidVerdict: bidBrief?.decision?.current === false ? "" : (bidBrief?.decision?.verdict ?? ""),
       failures,
     });
   }, [setId]);
@@ -978,7 +986,7 @@ function SetView({
               ? api.reviewStatus
               : state.kind === "brain"
                 ? api.brainStatus
-                : state.kind === "ingest" || state.kind === "archive"
+                : state.kind === "ingest" || state.kind === "archive" || state.kind === "scope_split"
                   ? api.ingestStatus
                   : api.estimateStatus; // scope and estimate share the estimate poll endpoint
           void pollJob(status, state.job_id as string, onJob)
@@ -1119,7 +1127,14 @@ function SetView({
         ) : tab === "site" ? (
           <SiteTab data={data} railOpen={railOpen} onError={onError} />
         ) : tab === "route" ? (
-          <RouteTab data={data} onError={onError} onRefresh={refresh} onTrack={onTrack} />
+          <RouteTab
+            data={data}
+            job={job}
+            onError={onError}
+            onRefresh={refresh}
+            onProgress={onJob}
+            onTrack={onTrack}
+          />
         ) : tab === "sourcing" ? (
           <SourcingTab data={data} demoMode={demoMode} onError={onError} />
         ) : tab === "price" ? (

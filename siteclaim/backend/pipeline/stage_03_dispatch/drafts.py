@@ -226,7 +226,8 @@ def create_gmail_drafts(
     """One Gmail DRAFT per assembled enquiry — ``(drafted firm ids, failed [{firm_id, reason}])``.
 
     ``on_created`` is called once per successful draft with
-    ``{firm_id, message_id, ref, to}`` — the OUTBOUND LEDGER's raw material. Every dispatched RFQ
+    ``{firm_id, trade, draft_id, message_id, idempotency_key, ref, to}`` — the OUTBOUND LEDGER's
+    raw material. Every dispatched RFQ
     is addressed to the operator during live testing, so it lands in the mailbox the poller watches
     carrying the ref tag and the blank SoR, indistinguishable from a genuine reply by query alone.
     The MESSAGE id is the explicit identity that makes it distinguishable, and this is the only
@@ -250,19 +251,24 @@ def create_gmail_drafts(
         try:
             svc = gmail_client.build_service()
         except gmail_client.GmailUnavailable as exc:
-            return [], [{"firm_id": d.get("firm_id", ""), "reason": str(exc)} for d in drafts]
+            gmail_client.note_draft_failure(str(exc))
+            return [], [
+                {"firm_id": d.get("firm_id", ""), "trade": d.get("trade", ""),
+                 "reason": str(exc)}
+                for d in drafts
+            ]
     drafted: list[str] = []
     failed: list[dict] = []
     for d in drafts:
         firm_id = d.get("firm_id", "")
         to = (d.get("to") or "").strip()
         if not to:
-            failed.append({"firm_id": firm_id,
+            failed.append({"firm_id": firm_id, "trade": d.get("trade", ""),
                            "reason": "no contact email on file — add one in the address book (GET /contacts)"})
             continue
         attachments = [(a["filename"], base64.b64decode(a["content_b64"])) for a in d.get("attachments", [])]
         try:
-            _draft_id, message_id = gmail_client.create_draft_ids(
+            draft_id, message_id = gmail_client.create_draft_ids(
                 to, d.get("subject", ""), d.get("body", ""), attachments, service=svc,
                 # Stamps X-SiteSource-Outbound. The message id ledger cannot survive the send
                 # (Gmail replaces the id), so the header is what actually identifies our own RFQ
@@ -270,8 +276,11 @@ def create_gmail_drafts(
                 ref=d.get("ref", ""))
             drafted.append(firm_id)
             if on_created is not None:
-                on_created({"firm_id": firm_id, "message_id": message_id,
+                on_created({"firm_id": firm_id, "trade": d.get("trade", ""),
+                            "draft_id": draft_id, "message_id": message_id,
+                            "idempotency_key": d.get("idempotency_key", ""),
                             "ref": d.get("ref", ""), "to": to})
         except gmail_client.GmailUnavailable as exc:
-            failed.append({"firm_id": firm_id, "reason": str(exc)})
+            failed.append({"firm_id": firm_id, "trade": d.get("trade", ""),
+                           "reason": str(exc)})
     return drafted, failed

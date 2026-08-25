@@ -188,9 +188,9 @@ def test_confirming_is_behind_the_same_review_gate(proposed):
         decisions.confirm_routes(set_id, {"electrical": "sublet"})
 
 
-def test_the_bridge_does_not_write_package_routes_chosen_route(proposed):
-    # /route/confirm keeps its role as the sole writer of chosen_route; the bridge records its
-    # decisions in its OWN table so the two never contend for that column.
+def test_the_bridge_mirrors_the_confirmed_route_into_the_canonical_route_table(proposed):
+    # Both dashboards read the canonical route table. The bridge keeps its audit mirror, but the
+    # human confirmation must update both in one transaction so the screens cannot disagree.
     from db import routing
 
     set_id = proposed()
@@ -198,7 +198,8 @@ def test_the_bridge_does_not_write_package_routes_chosen_route(proposed):
 
     conn = bridge_conn()
     try:
-        assert all(p["chosen_route"] is None for p in routing.read_proposal(conn, set_id))
+        by_key = {p["package_key"]: p["chosen_route"] for p in routing.read_proposal(conn, set_id)}
+        assert by_key["electrical"] == "sublet"
     finally:
         conn.close()
 

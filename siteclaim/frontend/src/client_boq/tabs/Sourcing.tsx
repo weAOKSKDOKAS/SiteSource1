@@ -15,7 +15,7 @@
 //    section, so a split tender sources each section as its own package with its own shortlist.
 //    There is deliberately no endpoint for it.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { SetData } from "../App";
 import { api } from "../api";
@@ -23,6 +23,7 @@ import type {
   AwaitingFirm,
   AwaitingPackage,
   BidReply,
+  BridgeAward,
   BridgeRouteProposalRead,
   Coverage,
   DispatchSet,
@@ -37,7 +38,7 @@ import type {
   TenderReplies,
 } from "../types";
 import { Button, ErrorNote, LoadingDots, OpenTab, WaitingOn, cx } from "../ui";
-import { Dispatch, type Draft } from "./sourcing/Dispatch";
+import { Dispatch, draftKey, splitDraftKey, type Draft } from "./sourcing/Dispatch";
 import { Level } from "./sourcing/Level";
 import { Recommend } from "./sourcing/Recommend";
 import { Shortlist } from "./sourcing/Shortlist";
@@ -50,6 +51,10 @@ const STEPS: { id: StepId; label: string }[] = [
   { id: "level", label: "Level & compare" },
   { id: "recommend", label: "Award" },
 ];
+
+function tradeLabel(trade: string): string {
+  return trade.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
 
 /** The section a `package_key` NAMES: `trade:SECTION` → `"SECTION"`, a bare `trade` → `null`.
  *
@@ -146,9 +151,14 @@ export function SourcingTab({
    *  The last live failure was a split under one slug and drafts under another; nothing was
    *  broken, the index simply was not there, and the only symptom was the sent attachment. */
   const [docIndex, setDocIndex] = useState<DocIndexState | null>(null);
+  const [docIndexError, setDocIndexError] = useState("");
 
   // Level & award.
   const [levelled, setLevelled] = useState<Record<string, LevelledBid[]> | null>(null);
+  /** Fingerprints of the exact comparison currently displayed. Latest reply fingerprints live in
+   *  `tenderReplies`; keeping these separate prevents a newly-polled fingerprint authorising an
+   *  award made from an older comparison the person actually saw. */
+  const [levelFingerprints, setLevelFingerprints] = useState<Record<string, string>>({});
   // The raw replies behind the editable rate matrix. The desk has no demo-case loader (the wizard
   // got these from one), so in DEMO the summary tables populate from the levelled sections while
   // the matrix stays empty; on the live path rates are corrected by re-uploading a return, which
@@ -167,10 +177,35 @@ export function SourcingTab({
   const [landed, setLanded] = useState(0);
   const [recommendations, setRecommendations] = useState<Record<string, Recommendation> | null>(null);
   const [awards, setAwards] = useState<Record<string, string>>({});
+  const [staleAwards, setStaleAwards] = useState<BridgeAward[]>([]);
+  /** Preserve the order of rapid ticks for one package. Two fire-and-forget PUTs could arrive in
+   *  reverse order and restore the earlier selection on reload even though the screen showed the
+   *  later one. Each package now has one small serial write lane. */
+  const approvalSaves = useRef<Record<string, Promise<void>>>({});
+
+  const applyLevelled = useCallback(
+    (bids: LevelledBid[], fingerprints: Record<string, string> = {}) => {
+    const grouped: Record<string, LevelledBid[]> = {};
+    for (const bid of bids) (grouped[bid.trade] ??= []).push(bid);
+    setLevelled(grouped);
+    setLevelFingerprints(fingerprints);
+    setLevelStale(false);
+    // A changed comparison invalidates machine advice and this session's award display. The
+    // persisted human award is retained as history; it is not silently deleted by a new return.
+    setRecommendations(null);
+    setAwards({});
+  }, []);
+
+  const applyAwardRows = useCallback((rows: BridgeAward[]) => {
+    setAwards(Object.fromEntries(
+      rows.filter((row) => row.current).map((row) => [row.package_key, row.firm_id]),
+    ));
+    setStaleAwards(rows.filter((row) => !row.current));
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [spl, prop, dec, cov, appr, reps, idx, sl] = await Promise.all([
+    const [spl, prop, dec, cov, appr, reps, idxResult, sl, preparedResult, awardResult] = await Promise.all([
       api.bridge.split(setId).catch(() => null),
       api.bridge.proposal(setId).catch(() => null),
       api.bridge.decisions(setId).catch(() => null),
@@ -184,28 +219,84 @@ export function SourcingTab({
       api.sourcing.tenderReplies(setId).catch(() => null),
       // The document index the dispatch gate will draft from — read here, not inside the step, so
       // the warning is on screen before anything is composed.
-      api.bridge.docIndex(setId).catch(() => null),
+      api.bridge.docIndex(setId)
+        .then((value) => ({ value, error: "" }))
+        .catch((e: unknown) => ({
+          value: null,
+          error: e instanceof Error ? e.message : String(e),
+        })),
       // THE CANDIDATE LIST. Persisting the ticks was useless without it: `shortlist` was React
       // state, so after a refresh the restored selection had nothing to land on and the operator
       // re-ran a 148-firm screen to get back where they already were.
       api.bridge.shortlist(setId).catch(() => null),
+      api.sourcing.preparedDrafts(setId)
+        .then((value) => ({ value, error: "" }))
+        .catch((e: unknown) => ({
+          value: null,
+          error: e instanceof Error ? e.message : String(e),
+        })),
+      api.bridge.awards(setId).catch(() => null),
     ]);
     setSplit(spl?.scope ?? null);
     setProposal(prop);
     setSublet(dec?.sublet_packages ?? []);
     setCoverage(cov);
-    setStoredApprovals(appr?.approvals ?? null);
-    if (appr?.approvals && Object.keys(appr.approvals).length) setApprovals(appr.approvals);
+    const saved = appr?.approvals ?? null;
+    const validApprovals = saved && sl?.shortlist
+      ? Object.fromEntries(
+          Object.entries(sl.shortlist.per_trade).map(([trade, candidates]) => {
+            const valid = new Set(candidates.map((c) => c.firm.firm_id));
+            return [trade, (saved[trade] ?? []).filter((firmId) => valid.has(firmId))];
+          }),
+        )
+      : saved;
+    setStoredApprovals(validApprovals);
+    if (validApprovals) setApprovals(validApprovals);
     setTenderReplies(reps);
-    setDocIndex(idx);
+    if (reps) applyLevelled(reps.levelled ?? [], reps.comparison_fingerprints ?? {});
+    applyAwardRows(awardResult?.awards ?? []);
+    setDocIndex(idxResult.value);
+    setDocIndexError(idxResult.error);
     if (sl?.shortlist) {
       setShortlist(sl.shortlist);
       setShortlistAt(sl.created_at || "");
     }
+    if (preparedResult.value?.drafts.length) {
+      setDrafts(Object.fromEntries(preparedResult.value.drafts.map((draft) => [
+        draftKey(draft.trade, draft.firm_id),
+        { subject: draft.subject, body: draft.body },
+      ])));
+    }
+    if (preparedResult.error) {
+      setError(`Reviewed enquiry drafts could not be restored: ${preparedResult.error}`);
+    }
     setLoading(false);
-  }, [setId]);
+  }, [setId, applyLevelled, applyAwardRows]);
 
   useEffect(() => {
+    // This component can stay mounted while the shell opens another tender.  Clear every
+    // tender-scoped result first; otherwise a tender with no shortlist inherits the previous
+    // tender's candidates, selections and drafts because `load()` only fills fields that exist.
+    setSplit(null);
+    setProposal(null);
+    setSublet([]);
+    setShortlist(null);
+    setShortlistAt("");
+    setApprovals({});
+    setStoredApprovals(null);
+    setDispatch(null);
+    setDrafts({});
+    setPlans(null);
+    setPlansError("");
+    setDocIndex(null);
+    setDocIndexError("");
+    setLevelled(null);
+    setLevelFingerprints({});
+    setReplies([]);
+    setTenderReplies(null);
+    setRecommendations(null);
+    setAwards({});
+    setStaleAwards([]);
     void load();
   }, [load]);
 
@@ -252,7 +343,7 @@ export function SourcingTab({
         Object.fromEntries(
           Object.entries(result.per_trade).map(([trade, cands]) => {
             const stored = storedApprovals?.[trade];
-            if (stored) {
+            if (stored !== undefined) {
               const ids = new Set(cands.map((c) => c.firm.firm_id));
               return [trade, stored.filter((f) => ids.has(f))];
             }
@@ -270,7 +361,7 @@ export function SourcingTab({
     setPlans(null);
     setPlansError("");
     api.sourcing
-      .dispatchPlan(scope, approvals, scope.project_name)
+      .dispatchPlan(setId, scope, approvals, scope.project_name)
       .then((p) => !stale && setPlans(p))
       .catch((e: unknown) => !stale && setPlansError(e instanceof Error ? e.message : String(e)));
     return () => {
@@ -287,29 +378,42 @@ export function SourcingTab({
     const next = ids.includes(firmId) ? ids.filter((f) => f !== firmId) : [...ids, firmId];
     setApprovals((cur) => ({ ...cur, [trade]: next }));
     setStoredApprovals((cur) => ({ ...(cur ?? {}), [trade]: next }));
-    // Fire and forget, and silent on failure: losing the write costs the persistence this change
-    // adds, nothing the operator is doing right now. An error banner over a click that visibly
-    // worked would be the worse lie.
-    void api.bridge.saveApprovals(setId, { [trade]: next }).catch(() => undefined);
+    const lane = `${setId}\u0000${trade}`;
+    const prior = approvalSaves.current[lane] ?? Promise.resolve();
+    approvalSaves.current[lane] = prior
+      .catch(() => undefined)
+      .then(() => api.bridge.saveApprovals(setId, { [trade]: next }))
+      .then(() => undefined)
+      .catch((e: unknown) => {
+        onError(`The shortlist selection could not be saved: ${e instanceof Error ? e.message : String(e)}`);
+      });
   };
 
-  const dispatchBody = (send: boolean) => ({
+  const draftOverrides = (reviewed: Record<string, Draft>) =>
+    Object.entries(reviewed)
+      .map(([key, value]) => {
+        const [trade, firm_id] = splitDraftKey(key);
+        return { trade, firm_id, subject: value.subject, body: value.body };
+      })
+      .filter((d) => d.trade && d.firm_id);
+
+  const dispatchBody = (send: boolean, reviewed: Record<string, Draft> = drafts) => ({
+    set_id: setId,
     shortlist,
     approvals,
     scope,
     project_name: scope?.project_name ?? "",
     send,
-    ...(send
-      ? {
-          draft_overrides: Object.entries(drafts).map(([key, value]) => {
-            const [trade, firm_id] = key.split(":");
-            return { trade, firm_id, subject: value.subject, body: value.body };
-          }),
-        }
-      : {}),
+    // The visible reviewed draft must be the one handed to Gmail.  This is sent on previews too so
+    // reopening or adding one firm composes only the missing draft instead of starting over.
+    draft_overrides: draftOverrides(reviewed),
+    // This button writes the local outbox.  It must never become an SMTP send merely because SMTP
+    // happens to be configured on the machine.
+    ...(send ? { dry_run: true } : {}),
   });
 
-  const composeDrafts = () => api.sourcing.dispatch(dispatchBody(false));
+  const composeDrafts = (reviewed: Record<string, Draft> = drafts) =>
+    api.sourcing.dispatch(dispatchBody(false, reviewed));
 
   const sendDispatch = () =>
     run(async () => {
@@ -318,25 +422,42 @@ export function SourcingTab({
 
   const prepareDrafts = (
     overrides: { package_key: string; removed: string[]; whole: string[] }[],
+    reviewed: Record<string, Draft>,
+    planWarningsAcknowledged: boolean,
   ) =>
     api.sourcing.dispatchDrafts({
-      ...dispatchBody(false),
+      ...dispatchBody(false, reviewed),
       attachment_overrides: overrides,
+      plan_warnings_acknowledged: planWarningsAcknowledged,
+    }).then((result) => {
+      // Refresh the preflight after a real attempt so the counter or token error appears without a
+      // page reload.
+      void api.sourcing.gmailStatus().then(setGmail).catch(() => undefined);
+      return result;
     });
 
   // --- level & award -------------------------------------------------------
   const refreshReplies = () =>
-    void api.sourcing
-      .tenderReplies(setId)
-      .then(setTenderReplies)
-      .catch(() => setTenderReplies(null)); // 404 = nothing has landed yet, which is a state
+    void Promise.all([
+      api.sourcing.tenderReplies(setId).catch(() => null),
+      api.bridge.awards(setId).catch(() => null),
+    ]).then(([next, awardResult]) => {
+      setTenderReplies(next); // 404 = nothing has landed yet, which is a state
+      // Award currency is evaluated against the active-reply fingerprints on every read. A reply
+      // refresh therefore refreshes the award state too; an old selection can never stay looking
+      // current after a replacement quote lands.
+      if (awardResult) applyAwardRows(awardResult.awards ?? []);
+    });
 
   // FIX 4 — the transport's own state, read once when the tab opens. Cheap (no network call on
   // the server side: token_state is checked without one) and it never fails the screen.
   useEffect(() => {
-    if (demoMode) return; // DEMO reports "demo" and there is no inbox to describe
+    if (demoMode) {
+      setGmail(null);
+      return;
+    }
     void api.sourcing.gmailStatus().then(setGmail).catch(() => setGmail(null));
-  }, [demoMode]);
+  }, [demoMode, step]);
 
   // FIX 5 — while Level & compare is VISIBLE and the server is actually polling, re-read the
   // tender's replies on the server's own cadence. `api.ts` said it outright: refreshed on demand,
@@ -348,16 +469,21 @@ export function SourcingTab({
   // It NEVER calls runLevel(). A comparison must not silently recompute under someone
   // mid-decision — a new arrival is offered, and the re-level is theirs to press.
   const pollSeconds = Math.max(15, gmail?.poll_seconds ?? 120);
-  const watching = step === "level" && !demoMode && Boolean(gmail?.polling_enabled);
+  const watching = (step === "level" || step === "recommend")
+    && !demoMode
+    && Boolean(gmail?.polling_enabled);
   useEffect(() => {
     if (!watching) return;
     let live = true;
     const tick = () => {
-      void api.sourcing
-        .tenderReplies(setId)
-        .then((next) => {
+      void Promise.all([
+        api.sourcing.tenderReplies(setId),
+        api.bridge.awards(setId).catch(() => null),
+      ])
+        .then(([next, awardResult]) => {
           if (!live) return;
           setTenderReplies(next);
+          if (awardResult) applyAwardRows(awardResult.awards ?? []);
           const n = next.replies.filter((r) => r.status === "active").length;
           setReplyMark((mark) => {
             if (mark !== null && n > mark) setLanded(n - mark);
@@ -372,14 +498,23 @@ export function SourcingTab({
       live = false;
       window.clearInterval(timer);
     };
-  }, [watching, setId, pollSeconds]);
+  }, [watching, setId, pollSeconds, applyAwardRows]);
 
   const runLevel = () =>
     run(async () => {
+      if (!demoMode) {
+        const [next, awardResult] = await Promise.all([
+          api.sourcing.tenderReplies(setId),
+          api.bridge.awards(setId).catch(() => null),
+        ]);
+        setTenderReplies(next);
+        applyLevelled(next.levelled ?? [], next.comparison_fingerprints ?? {});
+        if (awardResult) applyAwardRows(awardResult.awards ?? []);
+        setLanded(0);
+        return;
+      }
       const res = await api.sourcing.levelAll(replies, scope);
-      setLevelled(Object.fromEntries(res.sections.map((s2) => [s2.trade, s2.levelled])));
-      setLevelStale(false);
-      if (!demoMode) refreshReplies();
+      applyLevelled(res.sections.flatMap((s2) => s2.levelled));
     });
 
   const editRate = (firmId: string, itemRef: string, rate: number | null) => {
@@ -404,17 +539,40 @@ export function SourcingTab({
     const res = await api.sourcing.levelUpload(files, firmId, trade, setId);
     // A misdirected return is NOT filed — it comes back as a hint for the operator to confirm.
     if (res.misdirected) return res.misdirected;
-    await runLevel();
+    const next = await api.sourcing.tenderReplies(setId);
+    setTenderReplies(next);
+    applyLevelled(next.levelled ?? [], next.comparison_fingerprints ?? {});
+    setLanded(0);
+    refreshReplies();
     return null;
   };
 
   const withdrawReply = async (firmId: string, packageKey: string) => {
     await api.sourcing.withdrawReply(setId, firmId, packageKey);
-    await runLevel();
+    const next = await api.sourcing.tenderReplies(setId);
+    setTenderReplies(next);
+    applyLevelled(next.levelled ?? [], next.comparison_fingerprints ?? {});
+    setLanded(0);
+    refreshReplies();
   };
+
+  /** Active reply/package fingerprints compared with the exact comparison on screen. A
+   * replacement return can keep the active count unchanged, so counts alone cannot protect an
+   * award from being made against unseen evidence. */
+  const dirtyComparisonTrades = useMemo(() => {
+    if (demoMode || !levelled || !tenderReplies) return [];
+    const current = tenderReplies.comparison_fingerprints ?? {};
+    const trades = new Set([...Object.keys(levelFingerprints), ...Object.keys(current)]);
+    return [...trades].filter(
+      (trade) => (levelFingerprints[trade] ?? "") !== (current[trade] ?? ""),
+    );
+  }, [demoMode, levelled, tenderReplies, levelFingerprints]);
 
   const runRecommend = () =>
     run(async () => {
+      if (dirtyComparisonTrades.length > 0) {
+        throw new Error("A return or package scope changed. Re-level before recommending an award.");
+      }
       const flat = Object.values(levelled ?? {}).flat();
       const res = await api.sourcing.recommendAll(flat, {}, scope);
       setRecommendations(Object.fromEntries(res.sections.map((s2) => [s2.trade, s2.recommendation])));
@@ -442,7 +600,7 @@ export function SourcingTab({
       ) || (levelled?.[trade] ?? []).some((l) => l.firm_id === firmId);
 
     const push = (trade: string, firm: AwaitingFirm) => {
-      const key = `${trade} ${firm.firm_id}`;
+      const key = `${trade}::${firm.firm_id}`;
       if (seen.has(key)) return; // the in-session bundle already covered this firm
       seen.add(key);
       const pkg = byUnit.get(trade) ?? { trade, firms: [] };
@@ -470,7 +628,7 @@ export function SourcingTab({
         firm_name: d.firm_name,
         ref: d.ref,
         received: d.received || landed(d.trade, d.firm_id),
-        status: "recorded",
+        status: d.state ?? "recorded",
       });
     }
     return [...byUnit.values()];
@@ -555,6 +713,27 @@ export function SourcingTab({
         <div className="mx-auto max-w-4xl space-y-4 p-6">
           {error && <ErrorNote message={error} onDismiss={() => setError("")} />}
 
+          {dirtyComparisonTrades.length > 0 && (step === "level" || step === "recommend") && (
+            <div className="flex flex-wrap items-center gap-2 rounded-cb-card border border-cb-amber bg-cb-selected px-3 py-2 text-[11px] leading-relaxed text-cb-body">
+              <span>
+                Re-level required for {dirtyComparisonTrades.map((trade) => tradeLabel(trade)).join(", ")}.
+                A return or package scope changed after the displayed comparison was reviewed, so
+                its recommendation and award controls are closed.
+              </span>
+              <Button className="ml-auto" variant="brass" onClick={runLevel} disabled={busy}>
+                {busy ? "Re-levelling…" : "Re-level now"}
+              </Button>
+            </div>
+          )}
+
+          {step === "recommend" && staleAwards.length > 0 && (
+            <div className="rounded-cb-card border border-cb-bad-line bg-cb-bad-tint px-3 py-2 text-[11px] leading-relaxed text-cb-bad-dark">
+              {staleAwards.length} earlier award{staleAwards.length === 1 ? " is" : "s are"}
+              stale because the active reply or package scope changed. Review the current
+              comparison and award again; stale money is excluded from final pricing.
+            </div>
+          )}
+
           {step === "shortlist" ? (
             shortlist ? (
               <>
@@ -626,6 +805,7 @@ export function SourcingTab({
                 </div>
               )}
               <Dispatch
+                key={setId}
                 shortlist={shortlist}
                 approvals={approvals}
                 dispatch={dispatch}
@@ -634,10 +814,12 @@ export function SourcingTab({
                 plans={plans}
                 plansError={plansError}
                 docIndex={docIndex}
+                docIndexError={docIndexError}
+                gmail={gmail}
                 loading={busy}
                 onToggleApprove={toggleApprove}
                 onEditDraft={(trade, firmId, value) =>
-                  setDrafts((cur) => ({ ...cur, [`${trade}:${firmId}`]: value }))
+                  setDrafts((cur) => ({ ...cur, [draftKey(trade, firmId)]: value }))
                 }
                 onComposeDrafts={composeDrafts}
                 onPrepareDrafts={demoMode ? undefined : prepareDrafts}
@@ -679,8 +861,16 @@ export function SourcingTab({
                   {landed === 1 ? "it" : "them"}.
                   <button
                     type="button"
+                    onClick={runLevel}
+                    disabled={busy}
+                    className="cb-press ml-auto font-semibold underline disabled:opacity-50"
+                  >
+                    {busy ? "re-levelling…" : "re-level now"}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setLanded(0)}
-                    className="cb-press ml-auto underline"
+                    className="cb-press underline"
                   >
                     dismiss
                   </button>
@@ -717,30 +907,51 @@ export function SourcingTab({
             )}
             </>
           ) : recommendations ? (
-            <Recommend
-              sections={recommendations}
-              awards={awards}
-              awaitingTrades={awaitingTrades}
-              onSetAward={(trade, firm) => {
-                setAwards((cur) => ({ ...cur, [trade]: firm.firm_id }));
-                // PERSISTED, not just remembered: the award used to live only in this dict and
-                // died with the tab — so nothing downstream could ever know what a sublet package
-                // costs, and the tender total could not be assembled (node 43). The record is the
-                // human's press, with the levelled total of the return they chose.
-                void api.bridge
-                  .award(data.setId, trade, firm.firm_id, firm.firm_name, firm.corrected_total)
-                  .catch((e: unknown) => onError(e instanceof Error ? e.message : String(e)));
-              }}
-              onSkip={(trade) => {
-                setAwards((cur) => ({ ...cur, [trade]: "" }));
-                void api.bridge.clearAward(data.setId, trade).catch(() => undefined);
-              }}
-            />
+            <>
+              <Recommend
+                sections={recommendations}
+                awards={awards}
+                awaitingTrades={awaitingTrades}
+                blockedTrades={dirtyComparisonTrades}
+                onSetAward={(trade, firm) => {
+                  void (async () => {
+                    try {
+                      if (dirtyComparisonTrades.includes(trade)) {
+                        throw new Error("Re-level this package before awarding it.");
+                      }
+                      const record = await api.bridge.award(
+                        data.setId,
+                        trade,
+                        firm.firm_id,
+                        levelFingerprints[trade] ?? "",
+                      );
+                      setAwards((cur) => ({ ...cur, [trade]: record.firm_id }));
+                      setStaleAwards((cur) => cur.filter((row) => row.package_key !== trade));
+                    } catch (e) {
+                      onError(e instanceof Error ? e.message : String(e));
+                    }
+                  })();
+                }}
+                onSkip={(trade) => {
+                  void (async () => {
+                    try {
+                      await api.bridge.clearAward(data.setId, trade);
+                      setAwards((cur) => ({ ...cur, [trade]: "" }));
+                      setStaleAwards((cur) => cur.filter((row) => row.package_key !== trade));
+                    } catch (e) {
+                      onError(e instanceof Error ? e.message : String(e));
+                    }
+                  })();
+                }}
+              />
+            </>
           ) : levelled ? (
             <div className="space-y-3">
               <p className="max-w-3xl text-[12px] leading-relaxed text-cb-muted">
-                The engine ranks each package by corrected price, read against the firm database — a
-                fatal flag demotes a firm regardless of price. Claude narrates; you award.
+                The engine ranks each package on the tender's common quantity and scope basis, read
+                against the firm database — a fatal flag demotes a firm regardless of price. The
+                final BQ still uses the awarded item rates, not the peer-valued comparison total.
+                Claude narrates; you award.
               </p>
               <Button variant="brass" onClick={runRecommend} disabled={busy}>
                 {busy ? "Ranking…" : "Recommend an award"}

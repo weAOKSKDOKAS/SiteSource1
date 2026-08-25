@@ -40,7 +40,7 @@ metre because fixed set-up dominates. The evidence won.
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -96,6 +96,19 @@ class Check(BaseModel):
         return self.verdict == "stop"
 
 
+class ProgrammeChoice(BaseModel):
+    """The estimator's confirmed execution choice, stored against its evidence fingerprint."""
+
+    rigs: int = Field(ge=1)
+    mobilisations: int = Field(ge=0)
+    work_days_source: Literal["band", "site_groups"] = "band"
+    basis: str
+    basis_fingerprint: str
+    site_basis_fingerprint: str = ""
+    confirmed_by: str
+    confirmed_at: str
+
+
 class Programme(BaseModel):
     """The derived programme: days, rigs, standing time, and the material quantities that follow."""
 
@@ -104,6 +117,8 @@ class Programme(BaseModel):
     rock_fraction: float = 0.0
     band: Optional[Band] = None
 
+    band_work_days: float = 0.0     # Method A before any confirmed Site-group production basis
+    work_days_source: str = "band"
     work_days: float = 0.0          # P50 — the pricing basis
     work_days_p10: float = 0.0
     work_days_p90: float = 0.0
@@ -120,6 +135,12 @@ class Programme(BaseModel):
     work_days_available_per_rig: float = 0.0
     rigs_required: int = 0
     rigs_exact: float = 0.0
+    # Effective execution selection. Until a human confirms one this is the derived-floor fallback;
+    # the response's programme_choice state says plainly whether it is confirmed/current.
+    selected_rigs: int = 0
+    selected_mobilisations: int = 0
+    selected_duration_work_days: float = 0.0
+    selected_duration_calendar_days: float = 0.0
     standing_hours: float = 0.0
 
     mazier_samples: int = 0
@@ -165,6 +186,7 @@ def derive(quantities: Quantities, model: CostingModel) -> Programme:
 
     # --- Method A: the band sets the total -----------------------------------
     programme.work_days = quantities.total_m / band.rate * residual
+    programme.band_work_days = programme.work_days
     programme.work_days_p10 = programme.work_days * model.value("p10_multiplier", 1.0)
     programme.work_days_p90 = programme.work_days * model.value("p90_multiplier", 1.0)
     programme.blended_rate = (quantities.total_m / programme.work_days
@@ -205,9 +227,66 @@ def derive(quantities: Quantities, model: CostingModel) -> Programme:
         programme.rigs_required = math.ceil(programme.rigs_exact)
     programme.standing_hours = (programme.work_days * model.value("standing_allowance")
                                 * model.value("hours_per_day", 8.0))
+    # `derive()` remains a pure evidence surface. One mobilisation preserves the historical
+    # unconfirmed build-up; `_resolve_programme_choice` replaces it with the explicit choice (or
+    # its clearly provisional fallback) on the authoritative costing path.
+    select_resources(programme, model, max(1, programme.rigs_required), 1)
 
     _materials(programme, model)
     programme.checks = _checks(programme, model)
+    return programme
+
+
+def rebase_work_days(programme: Programme, model: CostingModel, work_days: float,
+                     source: Literal["band", "site_groups"]) -> Programme:
+    """Return the same tender programme on a different, human-grounded productive-day basis.
+
+    Site groups contribute total productive rig-days. They replace Method A's total; Method B
+    still divides that total between set-up, soil and rock, so every downstream item retains one
+    reconciled production basis rather than adding a second programme on top.
+    """
+    result = programme.model_copy(deep=True)
+    if not math.isfinite(work_days) or work_days <= 0:
+        result.problems.append(f"the {source.replace('_', ' ')} work-day basis is not positive")
+        return result
+    result.work_days_source = source
+    result.work_days = float(work_days)
+    result.work_days_p10 = result.work_days * model.value("p10_multiplier", 1.0)
+    result.work_days_p90 = result.work_days * model.value("p90_multiplier", 1.0)
+    result.blended_rate = result.quantities.total_m / result.work_days if result.work_days else 0.0
+    result.allocation = result.work_days / result.method_b_days if result.method_b_days else 1.0
+    result.divergence = (
+        result.method_b_days / result.work_days - 1.0 if result.method_b_days else 0.0
+    )
+    result.calendar_days = result.work_days * model.value("calendar_to_work_day", 1.0)
+    result.work_days_available_per_rig = (
+        model.value("contract_period_months") * model.value("working_days_per_month")
+    )
+    if result.work_days_available_per_rig:
+        result.rigs_exact = result.work_days / result.work_days_available_per_rig
+        result.rigs_required = math.ceil(result.rigs_exact)
+    else:
+        result.rigs_exact = 0.0
+        result.rigs_required = 0
+    result.standing_hours = (
+        result.work_days * model.value("standing_allowance") * model.value("hours_per_day", 8.0)
+    )
+    result.checks = _checks(result, model)
+    select_resources(result, model, max(1, result.rigs_required), 1)
+    return result
+
+
+def select_resources(programme: Programme, model: CostingModel, rigs: int,
+                     mobilisations: int) -> Programme:
+    """Apply the effective rig/mobilisation choice to a programme in place."""
+    programme.selected_rigs = max(1, int(rigs))
+    programme.selected_mobilisations = max(0, int(mobilisations))
+    programme.selected_duration_work_days = (
+        programme.work_days / programme.selected_rigs if programme.work_days else 0.0
+    )
+    programme.selected_duration_calendar_days = (
+        programme.selected_duration_work_days * model.value("calendar_to_work_day", 1.0)
+    )
     return programme
 
 

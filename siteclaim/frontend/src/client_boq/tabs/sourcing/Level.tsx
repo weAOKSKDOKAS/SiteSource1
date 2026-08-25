@@ -1,9 +1,9 @@
 // Sourcing step 3 — level & compare. Ported from StepLevel, restyled, behaviour unchanged.
 //
-// The one sentence this screen exists to make true: THE CORRECTED TOTAL IS OURS. A firm's claimed
-// total is what they wrote; the corrected total is what the deterministic rules engine recomputed
-// as qty × rate. The gap between them is the finding, and it is shown beside every figure rather
-// than folded silently into a single number. Claude parses a return; it never prices one.
+// The one sentence this screen exists to make true: EVERY TOTAL HAS A DECLARED BASIS. A firm's
+// claimed total is what they wrote; returned arithmetic is their quantity × rate; tender-quantity
+// evaluation replaces their quantity with the client's; and common-scope comparison peer-values
+// genuine gaps for ranking only. Claude parses a return; it never prices one.
 //
 // Two other rules carried over intact:
 //
@@ -66,7 +66,7 @@ export function Level(props: {
   const { sections, replies, stale, xlsxUrl, loading, onEditRate, onRecompute } = props;
   const [detail, setDetail] = useState<LevelledBid | null>(null);
   const trades = Object.keys(sections);
-  const claimedOf = new Map(replies.map((r) => [`${r.trade}:${r.firm_id}`, r.claimed_total ?? 0]));
+  const claimedOf = new Map(replies.map((r) => [`${r.trade}:${r.firm_id}`, r.claimed_total]));
 
   if (props.live)
     return (
@@ -85,10 +85,10 @@ export function Level(props: {
   return (
     <div className="space-y-4">
       <p className="max-w-3xl text-[12px] leading-relaxed text-cb-muted">
-        The rules engine recomputes every amount as qty × rate, sums the corrected total, flags
-        arithmetic errors, treats a missing rate or provisional sum as a scope gap, and keeps
-        exclusions as non-comparable. Each package is levelled only against its own bids. Edit a rate
-        and recompute to see the ranking move.
+        The rules engine recomputes qty × rate where a returned quantity exists, preserves a stated
+        amount-only lump sum, and leaves a rate-only schedule unextended. It flags arithmetic
+        errors, treats a line with no price signal as a scope gap, and keeps exclusions visible.
+        Each package is levelled only against its own bids.
       </p>
 
       {trades.map((trade, i) => (
@@ -122,7 +122,7 @@ export function Level(props: {
 
       <BidDrawer
         bid={detail}
-        claimed={detail ? claimedOf.get(`${detail.trade}:${detail.firm_id}`) ?? 0 : 0}
+        claimed={detail ? claimedOf.get(`${detail.trade}:${detail.firm_id}`) ?? null : null}
         onClose={() => setDetail(null)}
       />
     </div>
@@ -143,7 +143,7 @@ function TradeSection({
   trade: string;
   levelled: LevelledBid[];
   replies: BidReply[];
-  claimedOf: Map<string, number>;
+  claimedOf: Map<string, number | null>;
   loading: boolean;
   onEditRate: (firmId: string, itemRef: string, rate: number | null) => void;
   onOpenDetail: (bid: LevelledBid) => void;
@@ -154,32 +154,33 @@ function TradeSection({
   const items = replies[0]?.line_items.map((l) => ({ ref: l.item_ref, description: l.description })) ?? [];
   const line = (firmId: string, ref: string) =>
     replies.find((r) => r.firm_id === firmId)?.line_items.find((l) => l.item_ref === ref);
-  const cheapest = levelled.length ? Math.min(...levelled.map((b) => b.corrected_total)) : 0;
+  const cheapest = levelled.length ? Math.min(...levelled.map((b) => b.normalized_total)) : 0;
 
   return (
     <section className="space-y-3">
       <Card flush className="relative overflow-hidden">
         <ScanLine active={loading} />
         <h3 className="border-b border-cb-divider px-3 py-2 font-cb-sans text-[10px] font-semibold uppercase tracking-cb-chip text-cb-muted">
-          {tradeLabel(trade)} — claimed vs corrected
+          {tradeLabel(trade)} — price bases
         </h3>
         <div className="overflow-x-auto">
           <table className="w-full text-[12px]">
             <thead>
               <tr className="border-b border-cb-divider text-left font-cb-sans text-[10px] uppercase tracking-cb-chip text-cb-faint">
                 <th className="px-3 py-2 font-semibold">Firm</th>
-                <th className="px-3 py-2 text-right font-semibold">Claimed</th>
-                <th className="px-3 py-2 text-right font-semibold">Corrected</th>
-                <th className="px-3 py-2 text-right font-semibold">Normalised</th>
+                <th className="px-3 py-2 text-right font-semibold">Supplier stated</th>
+                <th className="px-3 py-2 text-right font-semibold">Returned-sheet total</th>
+                <th className="px-3 py-2 text-right font-semibold">Tender-quantity total</th>
+                <th className="px-3 py-2 text-right font-semibold">Normalized ranking only</th>
                 <th className="px-3 py-2 font-semibold">Notes</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-cb-divider">
               {[...levelled]
-                .sort((a, b) => a.corrected_total - b.corrected_total)
+                .sort((a, b) => a.normalized_total - b.normalized_total)
                 .map((b) => {
-                  const claimed = claimedOf.get(`${b.trade}:${b.firm_id}`) ?? 0;
-                  const delta = b.corrected_total - claimed;
+                  const claimed = claimedOf.get(`${b.trade}:${b.firm_id}`) ?? null;
+                  const delta = claimed == null ? null : b.corrected_total - claimed;
                   return (
                     <tr
                       key={b.firm_id}
@@ -187,19 +188,21 @@ function TradeSection({
                       title="Open the levelled-bid record"
                       className={cx(
                         "cursor-pointer",
-                        b.corrected_total === cheapest ? "bg-cb-ok-tint/50" : "hover:bg-cb-panel/70",
+                        b.normalized_total === cheapest ? "bg-cb-ok-tint/50" : "hover:bg-cb-panel/70",
                       )}
                     >
                       <td className="px-3 py-2 text-cb-ink-text">
                         <span className="font-medium">{b.firm_name}</span>{" "}
                         <span className="font-cb-mono text-[10px] text-cb-faint">{b.firm_id}</span>
                       </td>
-                      <td className="px-3 py-2 text-right font-cb-mono text-cb-body">{hkd(claimed)}</td>
+                      <td className="px-3 py-2 text-right font-cb-mono text-cb-body">
+                        {claimed == null ? "Not stated" : hkd(claimed)}
+                      </td>
                       <td className="px-3 py-2 text-right font-cb-mono font-semibold text-cb-ink-text">
                         {hkd(b.corrected_total)}
                         {/* The correction, stated. Red because a figure had to be changed — not a
                             style choice, the whole point of the screen. */}
-                        {Math.abs(delta) > 0.5 && (
+                        {delta != null && Math.abs(delta) > 0.5 && (
                           <span className="ml-1 text-[10px] text-cb-bad-dark">
                             ({delta > 0 ? "+" : ""}
                             {hkd(delta)})
@@ -207,6 +210,9 @@ function TradeSection({
                         )}
                       </td>
                       <td className="px-3 py-2 text-right font-cb-mono text-cb-body">
+                        {hkd(b.evaluated_total)}
+                      </td>
+                      <td className="px-3 py-2 text-right font-cb-mono font-semibold text-cb-ink-text">
                         {hkd(b.normalized_total)}
                       </td>
                       <td className="px-3 py-2">
@@ -260,7 +266,11 @@ function TradeSection({
                 </td>
                 {firms.map((f) => {
                   const l = line(f, ref);
-                  const corrected = l && l.rate != null ? l.qty * l.rate : null;
+                  const returnedAmount = l && l.rate != null && l.qty != null
+                    ? l.qty * l.rate
+                    : l?.rate == null && l?.amount != null
+                      ? l.amount
+                      : null;
                   return (
                     <td key={f} className="px-3 py-2 text-right align-top">
                       <input
@@ -275,7 +285,11 @@ function TradeSection({
                       {/* "scope gap", never HK$0 — an unpriced item is an incomplete bid, not a
                           cheap one, and the two must never render alike. */}
                       <div className="mt-0.5 font-cb-mono text-[10px] text-cb-faint">
-                        {corrected != null ? hkd(corrected) : "scope gap"}
+                        {returnedAmount != null
+                          ? hkd(returnedAmount)
+                          : l?.rate != null
+                            ? "rate only · not extended"
+                            : "scope gap"}
                       </div>
                     </td>
                   );
@@ -284,7 +298,7 @@ function TradeSection({
             ))}
             <tr className="border-t-2 border-cb-border-strong bg-cb-panel">
               <td className="px-3 py-2 font-cb-sans text-[10px] font-semibold uppercase tracking-cb-chip text-cb-muted">
-                Corrected total
+                Returned-sheet total
               </td>
               {firms.map((f) => (
                 <td key={f} className="px-3 py-2 text-right font-cb-mono text-[12px] font-bold text-cb-ink-text">
@@ -373,10 +387,10 @@ function BidDrawer({
   onClose,
 }: {
   bid: LevelledBid | null;
-  claimed: number;
+  claimed: number | null;
   onClose: () => void;
 }) {
-  const delta = bid ? bid.corrected_total - claimed : 0;
+  const delta = bid && claimed != null ? bid.corrected_total - claimed : null;
   return (
     <Drawer
       open={bid != null}
@@ -391,24 +405,24 @@ function BidDrawer({
           </span>
         )
       }
-      footer="Every corrected figure is recomputed by the deterministic rules engine as qty × rate — Claude parses the reply, it never prices."
+      footer="The deterministic engine recomputes qty × rate where quantity exists, preserves stated amount-only lumps, and never turns a rate-only or missing line into HK$0."
     >
       {bid && (
         <div className="space-y-3">
           <div>
-            <SectionLabel className="mb-1.5">Claimed vs corrected</SectionLabel>
+            <SectionLabel className="mb-1.5">Declared price bases</SectionLabel>
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-cb-card border border-cb-border bg-cb-panel px-3 py-2">
                 <SectionLabel>Claimed</SectionLabel>
                 <div className="mt-0.5 font-cb-mono text-[13px] font-semibold text-cb-body">
-                  {hkd(claimed)}
+                  {claimed == null ? "Not stated" : hkd(claimed)}
                 </div>
               </div>
               <div className="rounded-cb-card border border-cb-border bg-cb-panel px-3 py-2">
-                <SectionLabel>Corrected</SectionLabel>
+                <SectionLabel>Returned arithmetic</SectionLabel>
                 <div className="mt-0.5 font-cb-mono text-[13px] font-semibold text-cb-ink-text">
                   {hkd(bid.corrected_total)}
-                  {Math.abs(delta) > 0.5 && (
+                  {delta != null && Math.abs(delta) > 0.5 && (
                     <span className="ml-1 text-[10px] text-cb-bad-dark">
                       ({delta > 0 ? "+" : ""}
                       {hkd(delta)})
@@ -416,11 +430,62 @@ function BidDrawer({
                   )}
                 </div>
               </div>
+              <div className="rounded-cb-card border border-cb-border bg-cb-panel px-3 py-2">
+                <SectionLabel>Tender quantity</SectionLabel>
+                <div className="mt-0.5 font-cb-mono text-[13px] font-semibold text-cb-ink-text">
+                  {hkd(bid.evaluated_total)}
+                </div>
+              </div>
+              <div className="rounded-cb-card border border-cb-ok bg-cb-ok-tint px-3 py-2">
+                <SectionLabel>Common scope — ranking only</SectionLabel>
+                <div className="mt-0.5 font-cb-mono text-[13px] font-semibold text-cb-ink-text">
+                  {hkd(bid.normalized_total)}
+                </div>
+              </div>
             </div>
-            <div className="mt-1.5 font-cb-mono text-[10px] text-cb-faint">
-              Normalised (exclusions held out): {hkd(bid.normalized_total)}
-            </div>
+            <p className="mt-1.5 text-[10px] leading-relaxed text-cb-faint">
+              Common scope uses the client's quantities and peer-values missing returned items so
+              bids can be ranked like-for-like. It is comparison evidence, never the final tender
+              price. Declared exclusions remain visible and unresolved.
+            </p>
           </div>
+
+          <Collapse title="Tender-quantity item evaluation" count={bid.item_rates.length}>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[560px] text-[10px]">
+                <thead>
+                  <tr className="border-b border-cb-divider text-left uppercase tracking-cb-chip text-cb-faint">
+                    <th className="py-1.5 pr-2">Item</th>
+                    <th className="px-2 py-1.5 text-right">Returned qty</th>
+                    <th className="px-2 py-1.5 text-right">Tender qty</th>
+                    <th className="px-2 py-1.5 text-right">Rate</th>
+                    <th className="py-1.5 pl-2 text-right">Evaluated</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-cb-divider">
+                  {bid.item_rates.map((item, i) => (
+                    <tr key={`${item.canonical_ref || item.item_ref}-${i}`}>
+                      <td className="py-1.5 pr-2 font-cb-mono text-cb-ink-text">
+                        {item.canonical_ref || item.item_ref}
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-cb-mono text-cb-body">
+                        {item.returned_qty ?? "—"}
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-cb-mono text-cb-body">
+                        {item.tender_qty ?? "—"}
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-cb-mono text-cb-body">
+                        {item.rate == null ? "scope gap" : hkd(item.rate)}
+                      </td>
+                      <td className="py-1.5 pl-2 text-right font-cb-mono font-semibold text-cb-ink-text">
+                        {item.evaluated_amount == null ? "—" : hkd(item.evaluated_amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Collapse>
 
           <div className="space-y-1.5">
             <Collapse
@@ -621,7 +686,17 @@ function LiveLevel({
         </a>
       )}
 
-      <BidDrawer bid={detail} claimed={0} onClose={() => setDetail(null)} />
+      <BidDrawer
+        bid={detail}
+        claimed={
+          detail
+            ? records.find(
+                (r) => r.trade === detail.trade && r.firm_id === detail.firm_id && r.status === "active",
+              )?.claimed_total ?? null
+            : null
+        }
+        onClose={() => setDetail(null)}
+      />
       <RepliesDrawer
         unit={drawerUnit}
         records={drawerUnit ? recordsForUnit(drawerUnit) : []}
@@ -793,21 +868,22 @@ function LiveComparison({
   bids: LevelledBid[];
   onOpenDetail: (b: LevelledBid) => void;
 }) {
-  const cheapest = bids.length ? Math.min(...bids.map((b) => b.corrected_total)) : 0;
+  const cheapest = bids.length ? Math.min(...bids.map((b) => b.normalized_total)) : 0;
   return (
     <Card flush className="overflow-x-auto">
       <table className="w-full text-[12px]">
         <thead>
           <tr className="border-b border-cb-divider text-left font-cb-sans text-[10px] uppercase tracking-cb-chip text-cb-faint">
             <th className="px-3 py-2 font-semibold">Firm</th>
-            <th className="px-3 py-2 text-right font-semibold">Corrected</th>
-            <th className="px-3 py-2 text-right font-semibold">Normalised</th>
+            <th className="px-3 py-2 text-right font-semibold">Returned-sheet total</th>
+            <th className="px-3 py-2 text-right font-semibold">Tender-quantity total</th>
+            <th className="px-3 py-2 text-right font-semibold">Normalized ranking only</th>
             <th className="px-3 py-2 font-semibold">Notes</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-cb-divider">
           {[...bids]
-            .sort((a, b) => a.corrected_total - b.corrected_total)
+            .sort((a, b) => a.normalized_total - b.normalized_total)
             .map((b) => (
               <tr
                 key={b.firm_id}
@@ -815,7 +891,7 @@ function LiveComparison({
                 title="Open the levelled-bid record"
                 className={cx(
                   "cursor-pointer",
-                  b.corrected_total === cheapest ? "bg-cb-ok-tint/50" : "hover:bg-cb-panel/70",
+                  b.normalized_total === cheapest ? "bg-cb-ok-tint/50" : "hover:bg-cb-panel/70",
                 )}
               >
                 <td className="px-3 py-2 text-cb-ink-text">
@@ -826,6 +902,9 @@ function LiveComparison({
                   {hkd(b.corrected_total)}
                 </td>
                 <td className="px-3 py-2 text-right font-cb-mono text-cb-body">
+                  {hkd(b.evaluated_total)}
+                </td>
+                <td className="px-3 py-2 text-right font-cb-mono font-semibold text-cb-ink-text">
                   {hkd(b.normalized_total)}
                 </td>
                 <td className="px-3 py-2">
@@ -924,9 +1003,11 @@ function ReturnRow({
           ) : (
             <Chip className="bg-cb-panel text-cb-muted">
               {firm.status === "sent_mock"
-                ? "in outbox · awaiting"
+                ? "saved locally · not sent"
+                : firm.status === "drafted_gmail"
+                  ? "Gmail draft ready · not sent"
                 : firm.status === "recorded"
-                  ? "enquiry recorded · awaiting"
+                  ? "legacy enquiry · send unverified"
                   : "awaiting reply"}
             </Chip>
           )}

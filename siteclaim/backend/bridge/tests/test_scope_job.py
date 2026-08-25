@@ -209,6 +209,17 @@ def test_a_second_split_on_the_same_set_is_refused_not_queued(client, a_set, liv
     _drain(first)
 
 
+def test_the_bill_cannot_change_under_a_running_split(client, a_set, live):
+    job_id = jobs.JOBS.create("scope_split", set_id=a_set)
+    jobs.JOBS.update(job_id, status="running")
+
+    response = client.post(f"/bridge/{a_set}/bq-part", json={"part_ids": ["01-sr"]})
+
+    assert response.status_code == 409
+    assert job_id in response.json()["detail"]
+    jobs.JOBS.update(job_id, status="done")
+
+
 def test_the_estimate_scope_workflow_does_not_collide_with_it(client, a_set, live):
     """`scope` is already `/client-boq/estimate/scope`'s kind — sharing it would have each
     workflow 409 the other with a job the operator never started."""

@@ -99,6 +99,37 @@ def test_a_prose_reference_resolves_to_the_same_clause_a_bare_one_does() -> None
     assert [i.status for i in register.items] == [STATUS_CANDIDATE, STATUS_CANDIDATE]
 
 
+def test_a_reused_clause_number_is_resolved_by_its_exact_quote_and_part() -> None:
+    parsed = ParsedDocumentSet(set_id="t", clauses=[
+        ClauseItem(clause_id="1.1", part_id="01-conditions", source_doc="conditions.pdf",
+                   text="Payment shall be made within sixty days."),
+        ClauseItem(clause_id="1.1", part_id="02-specification", source_doc="specification.pdf",
+                   text="Concrete shall achieve forty MPa at 28 days."),
+    ])
+    register = DepartureRegister(set_id="t", items=[
+        DepartureItem(item=1, clause="1.1", part_id="01-conditions",
+                      cited_text="Payment shall be made within sixty days",
+                      status=STATUS_CANDIDATE),
+    ])
+    checks = verify_citations(register, parsed)
+    assert checks[0].ok and register.items[0].status == STATUS_CANDIDATE
+
+
+def test_a_reused_clause_number_without_a_unique_quote_fails_as_ambiguous() -> None:
+    parsed = ParsedDocumentSet(set_id="t", clauses=[
+        ClauseItem(clause_id="1.1", part_id="01-conditions", text="The Contractor shall comply."),
+        ClauseItem(clause_id="1.1", part_id="02-specification", text="The Contractor shall comply."),
+    ])
+    register = DepartureRegister(set_id="t", items=[
+        DepartureItem(item=1, clause="1.1", cited_text="The Contractor shall comply",
+                      status=STATUS_CANDIDATE),
+    ])
+    checks = verify_citations(register, parsed)
+    assert register.items[0].status == STATUS_CITATION_FAILED
+    assert "ambiguous" in checks[0].note
+    assert "01-conditions" in checks[0].note and "02-specification" in checks[0].note
+
+
 # ---------------------------------------------------------------------------
 # Composite quotations — a finding about a conflict quotes from several clauses
 # ---------------------------------------------------------------------------

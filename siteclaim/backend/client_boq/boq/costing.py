@@ -33,7 +33,7 @@ tender goes in is a commercial one, and it is not the app's.
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -41,7 +41,11 @@ from client_boq.boq import model as boq_model
 from client_boq.boq.buildup import Buildup
 from client_boq.boq.model import CostingModel
 from client_boq.boq.programme import Programme, Quantities
+from client_boq.estimate import money
 from client_boq.models import BillItem, ClientBill
+
+if TYPE_CHECKING:
+    from client_boq.boq.unbilled import UnbilledSweep
 
 # The four quantities the production model needs out of the bill.
 ROLE_HOLES = "holes"
@@ -323,8 +327,16 @@ class PricedRow(BaseModel):
     lump: bool = False
     pre_priced: bool = False
 
+    # Unique printed-row identity. `full_ref` is not unique on a malformed/client-duplicated BQ,
+    # and sweep money must never collapse or double-apply through a reference dictionary.
+    row_key: str = ""
+
     cost_basis: Optional[float] = None      # $ per unit, before mark-up
     direct_cost: Optional[float] = None
+    base_cost_basis: Optional[float] = None
+    base_direct_cost: Optional[float] = None
+    sweep_spread_cost: float = 0.0
+    sweep_loading_cost: float = 0.0
     selling_factor: float = 1.0
     rate_raw: Optional[float] = None
     rate_rounded: Optional[float] = None
@@ -370,11 +382,26 @@ class PricedBQ(BaseModel):
     #: as one somebody did.
     placeholders: list[str] = Field(default_factory=list)
     problems: list[str] = Field(default_factory=list)
+    sweep_spread_requested: float = 0.0
+    sweep_spread_applied: float = 0.0
+    sweep_loading_requested: float = 0.0
+    sweep_loading_applied: float = 0.0
+    sweep_residue_row_key: str = ""
+    sweep_problems: list[str] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
     def provisional(self) -> bool:
         return bool(self.placeholders)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def sweep_clean(self) -> bool:
+        return (
+            abs(self.sweep_spread_requested - self.sweep_spread_applied) <= 0.01
+            and abs(self.sweep_loading_requested - self.sweep_loading_applied) <= 0.01
+            and not self.sweep_problems
+        )
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -447,7 +474,8 @@ class PricedBQ(BaseModel):
 
 def price(bill: ClientBill, model: CostingModel, programme: Programme, buildup: Buildup,
           mappings: Optional[list[ItemMapping]] = None,
-          submitted: Optional[dict[str, float]] = None) -> PricedBQ:
+          submitted: Optional[dict[str, float]] = None,
+          sweep: Optional["UnbilledSweep"] = None) -> PricedBQ:
     """Price the bill. ``submitted`` carries any rate the estimator typed over the proposal."""
     mappings = mappings if mappings is not None else propose_pricing(bill, model)
     by_ref = {m.full_ref: m for m in mappings}
@@ -458,12 +486,15 @@ def price(bill: ClientBill, model: CostingModel, programme: Programme, buildup: 
 
     result = PricedBQ(set_id=bill.set_id, rev=bill.rev, problems=list(buildup.problems))
 
+    row_no = 0
     for item in bill.items:
         if item.is_parent:
             continue
+        row_no += 1
         mapping = by_ref.get(item.full_ref, ItemMapping(full_ref=item.full_ref))
         row = PricedRow(full_ref=item.full_ref, description=item.description, qty=item.qty,
                         unit=item.unit, lump=item.lump, pre_priced=item.pre_priced,
+                        row_key=f"{bill.rev}:{row_no}:{item.full_ref}",
                         basis_key=mapping.basis_key, lab_key=mapping.lab_key,
                         prelim_key=mapping.prelim_key, behaviour=behaviour_of(item),
                         selling_factor=factor)
@@ -566,6 +597,14 @@ def price(bill: ClientBill, model: CostingModel, programme: Programme, buildup: 
         row.amount = _extend(item, row.rate_to_submit)
         result.rows.append(row)
 
+    # Snapshot the unadjusted base on every run, then apply the live sweep once. The function
+    # rebuilds rows from scratch on every read, so repeated GETs cannot compound an allocation.
+    for row in result.rows:
+        row.base_cost_basis = row.cost_basis
+        row.base_direct_cost = row.direct_cost
+    if sweep is not None:
+        _apply_sweep(bill, result, model, overrides, sweep)
+
     result.total = sum(r.amount or 0.0 for r in result.rows)
     if result.placeholders:
         result.problems.append(
@@ -577,6 +616,126 @@ def price(bill: ClientBill, model: CostingModel, programme: Programme, buildup: 
             f"{len(result.unpriced)} item(s) have no cost basis: {', '.join(result.unpriced[:6])}"
             f"{'…' if len(result.unpriced) > 6 else ''}")
     return result
+
+
+def _allocate_money(total: float, weights: list[float]) -> tuple[list[float], Optional[int]]:
+    """Allocate a currency total by printed-row position, with an explicit cent residue.
+
+    References are deliberately absent: a client workbook may print the same reference twice and
+    the reader correctly keeps both. Position is the only identity that cannot collapse them.
+    """
+    total = money(total)
+    positive = [max(0.0, float(weight)) for weight in weights]
+    base = sum(positive)
+    if total <= 0 or base <= 0:
+        return [0.0 for _ in weights], None
+    shares = [money(total * weight / base) if weight > 0 else 0.0 for weight in positive]
+    residue_index = max(range(len(positive)), key=lambda index: positive[index])
+    residue = money(total - money(sum(shares)))
+    if residue:
+        shares[residue_index] = money(shares[residue_index] + residue)
+    return shares, residue_index
+
+
+def _apply_sweep(
+    bill: ClientBill,
+    result: PricedBQ,
+    model: CostingModel,
+    overrides: dict[str, float],
+    sweep: "UnbilledSweep",
+) -> None:
+    """Put routed unbilled costs into the authoritative cost-backed BQ rows exactly once."""
+    items = [item for item in bill.items if not item.is_parent]
+    if len(items) != len(result.rows):
+        result.sweep_problems.append(
+            "the printed BQ rows and authoritative priced rows do not align; sweep money was not applied")
+        result.problems.extend(result.sweep_problems)
+        return
+
+    def recoverable(index: int) -> bool:
+        item, row = items[index], result.rows[index]
+        return bool(
+            not item.pre_priced
+            and row.base_cost_basis is not None
+            and row.base_direct_cost is not None
+            and float(row.base_direct_cost) > 0
+            and (item.lump or item.qty is None or float(item.qty) > 0)
+            and row.source not in {"client", "typed", "unpriced"}
+        )
+
+    spread_requested = float(sweep.spread_total())
+    result.sweep_spread_requested = money(spread_requested)
+    eligible = [recoverable(index) for index in range(len(items))]
+    weights = [
+        float(result.rows[index].base_direct_cost or 0.0) if eligible[index] else 0.0
+        for index in range(len(items))
+    ]
+    shares, residue_index = _allocate_money(spread_requested, weights)
+    if spread_requested > 0 and not any(shares):
+        result.sweep_problems.append(
+            f"{money(spread_requested):,.2f} is routed to spread, but no cost-backed BQ row can carry it")
+    else:
+        for index, share in enumerate(shares):
+            result.rows[index].sweep_spread_cost = share
+        result.sweep_spread_applied = money(sum(shares))
+        if residue_index is not None:
+            result.sweep_residue_row_key = result.rows[residue_index].row_key
+
+    by_ref: dict[str, list[int]] = {}
+    for index, item in enumerate(items):
+        by_ref.setdefault(item.full_ref, []).append(index)
+    loadings = sweep.loadings()
+    result.sweep_loading_requested = money(sum(loadings.values()))
+    for ref, amount in sorted(loadings.items()):
+        amount = money(amount)
+        matches = by_ref.get(ref, [])
+        if not matches:
+            result.sweep_problems.append(
+                f"{amount:,.2f} is routed onto {ref}, but this BQ revision has no such item")
+            continue
+        if len(matches) != 1:
+            result.sweep_problems.append(
+                f"{amount:,.2f} is routed onto {ref}, which occurs {len(matches)} times; choose a "
+                "unique printed row before applying the loading")
+            continue
+        index = matches[0]
+        item, row = items[index], result.rows[index]
+        if not recoverable(index):
+            reason = (
+                "is priced by the client" if item.pre_priced else
+                "has no real cost-backed, recoverable rate" if row.base_cost_basis is None else
+                "has zero quantity/direct cost and cannot earn the loading"
+            )
+            result.sweep_problems.append(
+                f"{amount:,.2f} is routed onto {ref}, but that item {reason}")
+            continue
+        row.sweep_loading_cost = amount
+        result.sweep_loading_applied = money(result.sweep_loading_applied + amount)
+
+    for item, row in zip(items, result.rows):
+        adjustment = money(row.sweep_spread_cost + row.sweep_loading_cost)
+        if not adjustment:
+            continue
+        base_direct = float(row.base_direct_cost or 0.0)
+        divisor = 1.0 if item.lump or item.qty is None else float(item.qty or 0.0)
+        if divisor <= 0:
+            # Defensive: eligibility above should already have refused this shape.
+            result.sweep_problems.append(
+                f"{adjustment:,.2f} could not be extended through zero-quantity item {item.full_ref}")
+            continue
+        row.direct_cost = money(base_direct + adjustment)
+        row.cost_basis = (base_direct + adjustment) / divisor
+        row.rate_raw = row.cost_basis * row.selling_factor
+        row.rate_rounded = model.round_rate(row.rate_raw)
+        row.rate_to_submit = overrides.get(item.full_ref, row.rate_rounded)
+        row.amount = _extend(item, row.rate_to_submit)
+        statement = (
+            f"unbilled sweep adds {row.sweep_spread_cost:,.2f} spread"
+            f" and {row.sweep_loading_cost:,.2f} loading before the selling factor")
+        row.working = f"{row.working}; {statement}" if row.working else statement
+
+    if result.sweep_problems:
+        result.problems.extend(result.sweep_problems)
 
 
 def _extend(item: BillItem, rate: Optional[float]) -> Optional[float]:

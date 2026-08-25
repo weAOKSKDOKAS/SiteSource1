@@ -60,6 +60,10 @@ _INSTRUCTION = (
 )
 
 
+class IncompleteReviewRead(RuntimeError):
+    """At least one in-scope tender page/chunk was not read, so no approvable register exists."""
+
+
 def _chunk(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     """Split on page boundaries so a clause is never cut in half mid-sentence.
 
@@ -84,8 +88,7 @@ def _chunk(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
 
 def _structure(client: LLMClient, body: str, label: str,
                on_note: Optional[Callable[[str], None]] = None) -> list[ClauseItem]:
-    """One structuring call. A chunk that fails is REPORTED and skipped, never fatal — losing one
-    chunk of one part must not lose the whole document set.
+    """One structuring call. A failed chunk aborts the review instead of producing a smaller pack.
 
     "Reported" was a claim this function did not keep. It returned ``[]`` and said nothing, and the
     caller's comment asserted "the gap is already reported elsewhere" — which was not true either:
@@ -105,14 +108,15 @@ def _structure(client: LLMClient, body: str, label: str,
             system=_SYSTEM, user=_INSTRUCTION + body, target_model=ParsedDocumentSet,
             purpose=f"client_boq-review-ingest-{label}",
         )
-    except Exception as exc:  # noqa: BLE001 — a failed chunk is a gap, not a crash
+    except Exception as exc:  # noqa: BLE001 — translate provider failure into a review-basis error
+        message = (
+            f"chunk {label} could not be structured ({type(exc).__name__}: {exc}). Its clauses "
+            "would be absent from the register, so this review cannot be completed or approved. "
+            "Re-run the review to read it."
+        )
         if on_note:
-            on_note(
-                f"chunk {label} could not be structured ({type(exc).__name__}: {exc}). Its clauses "
-                f"are NOT in the register, and nothing downstream can tell that from a part with "
-                f"no clauses in it. Re-run the review to read it."
-            )
-        return []
+            on_note(message)
+        raise IncompleteReviewRead(message) from exc
     return list(parsed.clauses)
 
 
@@ -158,13 +162,12 @@ NON_CONTRACTUAL_CATEGORIES = frozenset({"pricing", "drawings"})
 OPTIONAL_CATEGORIES = frozenset({"specifications"})
 
 
-def skip_set(*, include_specifications: bool = False) -> frozenset[str]:
+def skip_set(*, include_specifications: bool = True) -> frozenset[str]:
     """Which categories one review run will not read.
 
-    The DEFAULT of this function skips specifications; the default of ``ingest_from_parts`` does
-    not. That is not an inconsistency — it is where the policy lives. The stage keeps the contract
-    it always had, so every existing caller and test behaves exactly as before; the decision about
-    what a REQUEST means belongs at the boundary that interprets the request.
+    The default reads specifications because they can control how the priced work is performed.
+    A caller can explicitly defer them for a partial run; the ingestion stage names every deferred
+    part so the reduced basis cannot look like a complete review.
     """
     if include_specifications:
         return NON_CONTRACTUAL_CATEGORIES
@@ -303,22 +306,39 @@ def ingest_from_parts(
     # Reading first costs a few seconds of local PDF text extraction and yields the real
     # denominator: the number of model calls this run will make.
     tasks: list[tuple[PartSpec, str, int, str]] = []      # (part, source, chunk_no, framed body)
+    unread: list[str] = []
     for part, pdf_path in readable:
         source = part.source_doc or pdf_path
         if source not in doc_names:
             doc_names.append(source)      # first-seen in INPUT order, exactly as before
         path = Path(pdf_path)
         if not pdf_path or not path.is_file():
+            unread.append(f"{part.part_id} {part.title}: its split PDF is missing")
             continue
         data = path.read_bytes()
         text = pdfops.page_text(data, 1, part.page_count())
         if not text.strip():
-            continue  # a scanned part contributes no clauses; ingest already flagged it
+            unread.append(
+                f"{part.part_id} {part.title}: no searchable/OCR text could be read from its pages"
+            )
+            continue
         for chunk_no, chunk in enumerate(_chunk(text), start=1):
             tasks.append((part, source, chunk_no, (
                 f"=== {source} — part {part.n:02d} {part.title} "
                 f"(source pages {part.start}-{part.end}) ===\n{chunk}"
             )))
+
+    if unread:
+        detail = "; ".join(unread[:8])
+        if len(unread) > 8:
+            detail += f"; and {len(unread) - 8} more"
+        message = (
+            f"The review stopped because {len(unread)} in-scope part(s) were unread: {detail}. "
+            "Restore/OCR those parts and run the review again; a partial register cannot be approved."
+        )
+        if on_note:
+            on_note(message)
+        raise IncompleteReviewRead(message)
 
     if count_cb is not None:
         count_cb(0, len(tasks))           # the honest denominator, known only now
@@ -334,10 +354,9 @@ def ingest_from_parts(
     # that trips a 429 is slower than the sequential run it replaced, because every retry is a
     # fresh minute.
     #
-    # `_structure` swallows its own exceptions and returns `[]`. That must stay INSIDE the worker:
-    # `run_calls` re-raises the first exception `map` sees, so an exception escaping here would
-    # take the whole batch down — where today one bad chunk is one gap in one part. `LLMClient`
-    # builds its SDK clients under `_clients_lock`, so concurrent first-calls are already safe.
+    # A structuring exception deliberately escapes through `run_calls`: the job becomes ERROR and
+    # no smaller, deceptively clean register is saved. `LLMClient` builds SDK clients under
+    # `_clients_lock`, so concurrent first-calls are already safe.
     done_lock = threading.Lock()
     done_count = 0
 
@@ -397,6 +416,11 @@ def ingest_review_documents(
         if workspace is not None and project_name:
             workspace.save_upload(project_name, name, data)
         text, _page_images = extract_document(data, content_type, table_aware=True)
+        if not text.strip():
+            raise IncompleteReviewRead(
+                f"The review stopped because {name!r} yielded no searchable/OCR text. "
+                "OCR or replace the file and run the review again; a partial register cannot be approved."
+            )
         blocks.append(f"=== {name} ===\n{text}")
 
     user = _INSTRUCTION + "\n\n".join(blocks) + f"\n\nDocument names: {doc_names}"

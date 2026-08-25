@@ -228,7 +228,11 @@ function TradeSection({
                 </td>
                 {firms.map((f) => {
                   const l = line(f, ref);
-                  const corrected = l && l.rate != null ? l.qty * l.rate : null;
+                  const corrected = l && l.rate != null && l.qty != null
+                    ? l.qty * l.rate
+                    : l?.rate == null && l?.amount != null
+                      ? l.amount
+                      : null;
                   return (
                     <td key={f} className="px-3 py-2 text-right align-top">
                       <input
@@ -239,7 +243,11 @@ function TradeSection({
                         className="tabular w-24 rounded border border-line bg-card px-2 py-1 text-right text-xs text-ink focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                       />
                       <div className="tabular mt-0.5 text-[11px] text-ink-faint">
-                        {corrected != null ? hkd(corrected) : "scope gap"}
+                        {corrected != null
+                          ? hkd(corrected)
+                          : l?.rate != null
+                            ? "rate only · not extended"
+                            : "scope gap"}
                       </div>
                     </td>
                   );

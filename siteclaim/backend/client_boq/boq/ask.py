@@ -30,6 +30,8 @@ the model reaching for training data.
 
 from __future__ import annotations
 
+import re
+
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -140,8 +142,15 @@ def validate(raw: dict, ground: Ground) -> Answer:
                 f"was given. A citation to something that was never supplied reads exactly like a "
                 f"real one.")
             continue
-        out.citations.append(Citation(source=known_sources[source.lower()],
-                                      quote=str((item or {}).get("quote") or "").strip()))
+        canonical = known_sources[source.lower()]
+        quote = str((item or {}).get("quote") or "").strip()
+        comparable_quote = re.sub(r"\s+", " ", quote).casefold()
+        comparable_source = re.sub(r"\s+", " ", ground.sources[canonical]).casefold()
+        if len(comparable_quote) >= 8 and comparable_quote not in comparable_source:
+            out.stripped.append(
+                f"STRIPPED a citation quote whose words do not occur in source {canonical!r}.")
+            continue
+        out.citations.append(Citation(source=canonical, quote=quote))
 
     for key in raw.get("figures_used") or []:
         name = str(key).strip()
@@ -152,7 +161,40 @@ def validate(raw: dict, ground: Ground) -> Answer:
                 f"STRIPPED a reference to figure {name!r}, which the engine did not compute. Any "
                 f"number in the prose that came from it is the model's, not this tender's.")
 
-    if not out.citations and not out.cannot_answer:
-        out.cannot_answer = ("nothing in this answer is cited to the tender, so treat the prose as "
-                             "a suggestion rather than a finding")
+    # A schema with no numeric field does not stop a model typing a made-up number into prose.
+    # Reject the whole prose answer when it contains a numeric token absent from every supplied
+    # source/figure. This is intentionally strict: an answer with one invented rate is not made
+    # safe by deleting only the digits and leaving the sentence around them.
+    supplied_text = " ".join([*ground.sources.values(), *ground.figures.values()])
+    supplied_numbers = {_normal_number(token) for token in _number_tokens(supplied_text)}
+    unsupported = [
+        token for token in _number_tokens(out.answer)
+        if _normal_number(token) not in supplied_numbers
+    ]
+    if unsupported:
+        out.stripped.append(
+            "STRIPPED the prose answer because it contained number(s) absent from the tender "
+            f"ground: {', '.join(unsupported[:8])}.")
+        out.answer = ""
+        out.cannot_answer = (
+            "the drafted answer introduced a number the tender or pricing engine did not supply"
+        )
+
+    if not out.citations:
+        citation_gap = ("nothing in this answer is cited to the tender, so treat the prose as "
+                        "a suggestion rather than a finding")
+        out.cannot_answer = (
+            f"{citation_gap}; {out.cannot_answer}" if out.cannot_answer else citation_gap
+        )
     return out
+
+
+_NUMBER = re.compile(r"(?<![A-Za-z0-9_])(?:HK\$|[$])?\d[\d,]*(?:\.\d+)?%?")
+
+
+def _number_tokens(text: str) -> list[str]:
+    return _NUMBER.findall(text or "")
+
+
+def _normal_number(token: str) -> str:
+    return token.upper().replace("HK$", "").replace("$", "").replace(",", "").strip()

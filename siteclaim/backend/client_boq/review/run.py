@@ -93,7 +93,7 @@ def run_review(
     progress_cb: Optional[ProgressCB] = None,
     on_note: Optional[Callable[[str], None]] = None,
     count_cb: Optional[Callable[[int, int], None]] = None,
-    include_specifications: bool = False,
+    include_specifications: bool = True,
 ) -> DepartureRegister:
     """Run the review end to end and persist it. Returns the assembled, citation-checked register.
 
@@ -105,11 +105,11 @@ def run_review(
     today, which parts were not read for contractual positions, and whether the set contained a
     contractual document at all.
 
-    ``include_specifications`` reads the specification tree as well. It is off by default because a
-    real government pack is mostly specification appendices — 150 of ND/2025/04's 206 parts — and
-    those are borehole logs and test schedules rather than contractual positions. The parts are
-    NAMED in the notes rather than dropped, and this flag brings them back. See
-    :func:`s01_ingest.skip_set` for why this is a skip-list rather than an allow-list.
+    ``include_specifications`` reads the specification tree as well and defaults on. Specifications,
+    schedules and drawings can change scope, methodology, temporary works and mobilisation, so a
+    complete live tender review may not omit them merely to run faster. Turning it off is an
+    explicit partial-review choice and the deferred files are named in the notes. See
+    :func:`s01_ingest.skip_set` for why this remains a skip-list rather than an allow-list.
     """
 
     def step(stage: str) -> None:
@@ -182,6 +182,7 @@ def run_review(
             slug, parsed, summary, departures,
             scope_items=scope_items, program_items=program_items,
             cashflow=cashflow_section, cashflow_items=cashflow_items,
+            criteria_snapshot=list(library.criteria),
         )
 
         # s08 — deterministic citation guard over ALL line items (mutates failed lines).

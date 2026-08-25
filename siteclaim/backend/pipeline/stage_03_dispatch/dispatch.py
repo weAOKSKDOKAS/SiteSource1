@@ -21,6 +21,7 @@ mock outbox JSON file and flips their status to ``sent_mock``.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 from pipeline.concurrency import run_calls
@@ -182,6 +183,26 @@ def _compose_emails(
     }
 
 
+def _live_compose_client(client: Optional[LLMClient]) -> Optional[LLMClient]:
+    """Return the explicitly requested composer, or ``None`` for the instant template path.
+
+    RFQ prose is boilerplate around already-decided project/package facts.  Routing every modal
+    open through a reasoning model made this human gate take 15–55 seconds in the live logs and
+    bought no decision quality.  Live composition is therefore deterministic by default; an
+    operator who genuinely wants AI wording can opt in with ``RFQ_COMPOSE_PROVIDER`` and chooses
+    the provider explicitly instead of accidentally inheriting the 32k-token reasoning route.
+
+    Tests and specialised callers can still inject a client directly.  DEMO continues to read its
+    baked fixture, preserving the showcase content without a network call.
+    """
+    if client is not None:
+        return client
+    if demo_mode():
+        return LLMClient()
+    provider = os.getenv("RFQ_COMPOSE_PROVIDER", "").strip().lower()
+    return LLMClient(provider=provider) if provider else None
+
+
 def _compose_prompt(scaffold: list[tuple[str, str, str, list[str]]], project_name: str) -> str:
     lines = "\n".join(f"- {name} ({fid}) — trade: {trade}" for (trade, fid, name, _d) in scaffold)
     return f"Project: {project_name}\nCompose one RFQ email per firm:\n{lines}"
@@ -198,6 +219,8 @@ def build_dispatch(
     tender_id: str = "",
     workspace: Optional[Workspace] = None,
     client: Optional[LLMClient] = None,
+    precomposed: Optional[dict[tuple[str, str], tuple[str, str]]] = None,
+    record_registry: bool = True,
 ) -> DispatchSet:
     """Assemble approved bundles. Only approved, shortlisted firms appear; each
     bundle carries only its trade's documents and a composed email; status is set
@@ -206,7 +229,6 @@ def build_dispatch(
     ``bundle_doc_refs`` stays the human-readable label list. When ``tender``/
     ``workspace`` are given, ``attachments`` are the routed real files (general docs +
     this trade's docs + the generated SoR sheet) for the live send path (§5)."""
-    client = client or LLMClient()
     tender_id = tender_id or project_name
 
     # Deterministic scaffold: which firms (approved AND shortlisted), which trade docs.
@@ -219,7 +241,23 @@ def build_dispatch(
                 continue  # approved a firm that is not on the shortlist -> skip
             scaffold.append((trade, fid, cand.firm.name, _bundle_docs(trade, scope)))
 
-    emails = _compose_emails(scaffold, project_name, demo_fixture, client)
+    # The review surface has already paid for composition and shows that exact text to the
+    # operator.  The Gmail hand-off used to call this function a second time, which meant a second
+    # model round-trip (the apparent "hang" after Review) and could produce different text from the
+    # draft the person had just approved.  Reuse complete reviewed drafts and compose only keys the
+    # caller does not already have.
+    reviewed = precomposed or {}
+    missing = [row for row in scaffold if (row[0], row[1]) not in reviewed]
+    emails = dict(reviewed)
+    if missing:
+        composer = _live_compose_client(client)
+        if composer is None:
+            emails.update({
+                (trade, fid): _template_email(name, trade, project_name)
+                for trade, fid, name, _docs in missing
+            })
+        else:
+            emails.update(_compose_emails(missing, project_name, demo_fixture, composer))
 
     # Attachments are per-trade: assemble once per trade (the SoR sheet is generated
     # once), then shared by every firm approved for that trade.
@@ -234,7 +272,11 @@ def build_dispatch(
     bundles: list[DispatchBundle] = []
     for (trade, fid, name, docs) in scaffold:
         ref = make_ref(tender_id, fid, trade)
-        if workspace is not None:
+        # Merely opening the review modal is a preview, not a dispatch.  Recording it here made the
+        # Level screen say a firm was awaiting a return before a Gmail draft (or even an outbox
+        # confirmation) existed.  API callers now opt out for previews and record only at the
+        # actual hand-off.
+        if workspace is not None and record_registry:
             record_dispatch(workspace, ref, tender_id, fid, trade)
         subject, body = emails[(trade, fid)]
         body = _with_pricing_note(body, attachments_by_trade.get(trade, []))
