@@ -1,0 +1,29 @@
+{
+  "features": [
+    {
+      "kind": "road",
+      "what_is_drawn": "A sealed carriageway drawn as a double line running roughly north-south, annotated with a printed road name.",
+      "printed_name": "KA LUNG ROAD",
+      "where": "along the eastern edge of the crop, a short way east of the borehole",
+      "why_it_might_matter": "A named sealed road this close could mean the rig reaches the hole on its own wheels, but whether the last stretch from the road to the hole is trafficable is not something this plan shows.",
+      "confidence": "high"
+    },
+    {
+      "kind": "contour",
+      "what_is_drawn": "Several contour lines bunched close together between the road and the borehole.",
+      "printed_name": "",
+      "where": "crossing the crop between the road on the east and the hole near the centre",
+      "why_it_might_matter": "Closely spaced contours are steep ground; getting plant across it from the road may need a track or a platform rather than a straight drive-up.",
+      "confidence": "medium"
+    },
+    {
+      "kind": "track",
+      "what_is_drawn": "A single fainter line, annotated 'Track', leaving the road and climbing towards the hole.",
+      "printed_name": "",
+      "where": "runs from the road at the east up toward the borehole",
+      "why_it_might_matter": "An existing track, if it takes the rig's weight, is the likely access route — but a drawn track can be a footpath's width and this plan does not say.",
+      "confidence": "medium"
+    }
+  ],
+  "could_not_read": "A second annotation just south-east of the hole runs off the edge of the crop and its name could not be read; widen the window to see it."
+}
