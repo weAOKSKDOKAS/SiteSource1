@@ -207,6 +207,33 @@ export function BidTab({
                 signals.coverage.bills_without_list.length > 0
               }
             />
+            {/* The read half of the closeout loop: how the last tenders in this database ended.
+                Counts and one concrete story — never a win probability, and never a driver of
+                the suggestion below; how the last one went is context for a judgement, not a
+                rule input. Absent history renders as "none yet", not as a warning. */}
+            {signals.track_record && (
+              <Signal
+                label="Track record"
+                value={
+                  signals.track_record.won + signals.track_record.lost === 0
+                    ? "none yet"
+                    : `${signals.track_record.won} won · ${signals.track_record.lost} lost`
+                }
+                detail={
+                  signals.track_record.most_recent
+                    ? `most recent: ${signals.track_record.most_recent.set_id} — ${signals.track_record.most_recent.status.toUpperCase()}` +
+                      (signals.track_record.most_recent.lessons.length
+                        ? ` · ${signals.track_record.most_recent.lessons.length} lesson(s): ` +
+                          signals.track_record.most_recent.lessons
+                            .map((l) => l.lesson)
+                            .join("; ")
+                        : "")
+                    : "no resolved tender recorded in this database yet"
+                }
+                source={signals.track_record.source}
+                unknown={signals.track_record.won + signals.track_record.lost === 0}
+              />
+            )}
           </div>
         </section>
 

@@ -252,3 +252,61 @@ class TestTheBriefAsAWhole:
 
     def test_the_brief_keys_on_run_ref(self, conn):
         assert bid.bid_brief(SET)["set_id"] == run_ref_for(SET)
+
+
+class TestTheTrackRecordSignal:
+    """The read half of the closeout feedback loop. The write half (outcome + lessons → the
+    tender's row and the benchmark corpus) had existed since Feature B with no production
+    reader — the loop recorded and never informed. The brief now carries it as a NAVY signal:
+    a deterministic read that names its source, counts plus ONE concrete story, and never a
+    win probability — which is precisely the score this module refuses to compute."""
+
+    def test_resolved_tenders_reach_a_new_tenders_brief_with_their_lessons(self, conn):
+        from bridge import closeout
+
+        closeout.set_outcome("older-won-tender", closeout.WON, "Beat two bidders on programme.")
+        closeout.set_outcome("recent-lost-tender", closeout.LOST, "Rates 8% over the winner.")
+        closeout.add_lesson("recent-lost-tender", "pricing", "Class B access was over-carried.")
+        closeout.add_lesson("recent-lost-tender", "programme", "Two rigs, not three.")
+
+        record = bid.signals_for(SET)["track_record"]
+        assert record["won"] == 1 and record["lost"] == 1
+        assert record["source"], "a navy signal names where it came from"
+        latest = record["most_recent"]
+        assert latest["set_id"] == run_ref_for("recent-lost-tender")
+        assert latest["status"] == closeout.LOST
+        assert latest["outcome_notes"] == "Rates 8% over the winner."
+        assert [l["lesson"] for l in latest["lessons"]] == [
+            "Class B access was over-carried.", "Two rigs, not three."]
+
+    def test_the_tender_being_briefed_is_not_its_own_history(self, conn):
+        from bridge import closeout
+
+        closeout.set_outcome(SET, closeout.WON, "This tender itself.")
+        record = bid.signals_for(SET)["track_record"]
+        assert record["won"] == 0 and record["lost"] == 0
+        assert record["most_recent"] is None
+
+    def test_no_resolved_history_is_a_state_not_a_warning(self, conn):
+        from bridge import closeout
+
+        # submitted/withdrawn are not resolved outcomes and feed nothing — same rule as the corpus.
+        closeout.set_outcome("still-out-tender", closeout.SUBMITTED, "")
+        record = bid.signals_for(SET)["track_record"]
+        assert record == {"won": 0, "lost": 0, "most_recent": None, "source": record["source"]}
+
+    def test_a_lost_history_never_drives_the_recommendation(self, conn):
+        """Informs, never drives — the whole design. Turning past outcomes into the verdict is a
+        win-probability with the arithmetic hidden, and the rule must read exactly as it did
+        before the signal existed."""
+        from bridge import closeout
+
+        for n in range(3):
+            closeout.set_outcome(f"lost-tender-{n}", closeout.LOST, "")
+
+        _save(conn, _register(_line(status=cb_models.STATUS_DISMISSED, decided_by="R. Lam")),
+              approved=True)
+        signals = bid.signals_for(SET)
+        assert signals["track_record"]["lost"] == 3
+        assert bid.recommend(signals)["verdict"] == bid.BID
+        assert not any("lost" in r.lower() for r in bid.recommend(signals)["reasons"])

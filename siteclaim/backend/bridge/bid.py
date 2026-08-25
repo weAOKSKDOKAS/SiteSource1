@@ -341,13 +341,14 @@ def signals_for(set_id: str) -> dict:
     Deterministic reads of artifacts that already exist. Nothing here is computed for this screen,
     nothing is a score, and anything that cannot be read honestly is the string ``"unknown"``.
     """
+    from bridge import closeout
     from client_boq import store as cb_store
 
     ref = run_ref_for(set_id)
     conn = bridge_conn()
     try:
         departures, scope_gaps = _register_signals(conn, ref)
-        return {
+        signals = {
             "deadline": _deadline_signal(conn, ref),
             "open_clarifications": {
                 "count": cb_store.open_rfi_count(conn, ref),
@@ -363,6 +364,15 @@ def signals_for(set_id: str) -> dict:
         }
     finally:
         conn.close()
+    # The read half of the closeout feedback loop: what happened the last times we bid. Counts
+    # plus ONE concrete story (the most recent resolved tender, its notes, its lessons) — never a
+    # win probability, which is exactly the score this module refuses to fabricate. Like coverage
+    # and the deadline, it informs and does not drive: `recommend` never reads it.
+    signals["track_record"] = {
+        **closeout.track_record(exclude_set_id=ref),
+        "source": "tender outcomes and lessons recorded at closeout, this database",
+    }
+    return signals
 
 
 def recommend(signals: dict) -> dict:
@@ -384,9 +394,12 @@ def recommend(signals: dict) -> dict:
     evidence beside it rather than asking to be believed. A recommendation with no visible reasons
     is an opinion; one that lists its inputs is an argument somebody can disagree with.
 
-    Coverage and the deadline are reported as signals but do NOT drive the verdict: a missing
-    coverage list is a completeness risk to weigh, and a tight deadline is a capacity question —
-    both are the estimator's to judge, and neither is a reason a machine should propose pausing.
+    Coverage, the deadline and the track record are reported as signals but do NOT drive the
+    verdict: a missing coverage list is a completeness risk to weigh, a tight deadline is a
+    capacity question, and how the last tenders went is context for a judgement about THIS one —
+    all three are the estimator's to weigh, and none is a reason a machine should propose pausing.
+    A lost history especially must not flip the rule: turning past outcomes into a
+    recommendation is a win-probability with the arithmetic hidden.
     """
     reasons: list[str] = []
 

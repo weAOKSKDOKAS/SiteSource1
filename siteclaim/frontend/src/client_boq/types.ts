@@ -1097,6 +1097,22 @@ export interface BidSignals {
     partial?: number;
     unmatched_clauses?: number;
   };
+  /** The read half of the closeout feedback loop: how the OTHER tenders in this database ended.
+   *  Counts plus one concrete story (the most recent resolved tender, its notes, its lessons) —
+   *  never a win probability, which is exactly the score the bid module refuses to compute.
+   *  Informs, never drives: the recommendation rule does not read it. */
+  track_record: BidSignal & {
+    won: number;
+    lost: number;
+    most_recent: {
+      set_id: string;
+      status: string;
+      outcome_notes: string;
+      decided_by: string;
+      decided_at: string;
+      lessons: { id: number; set_id: string; category: string; lesson: string; created_at: string }[];
+    } | null;
+  };
 }
 
 export interface BidRecommendation {

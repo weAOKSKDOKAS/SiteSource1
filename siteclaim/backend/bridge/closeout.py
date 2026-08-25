@@ -270,6 +270,54 @@ def list_events(set_id: str) -> list[dict]:
         conn.close()
 
 
+def track_record(exclude_set_id: str = "") -> dict:
+    """Every RESOLVED tender in this database, for the next tender's bid brief — the read half of
+    the feedback loop.
+
+    The write half has existed since Feature B: a won/lost outcome and its lessons land in the
+    tender's own row and in the benchmark corpus. But nothing on a FUTURE tender ever read them —
+    the loop recorded and never informed, which is a diary, not a memory. This is the deliberate
+    read: deterministic, provenance-named, and shaped as a bid-brief signal (see
+    ``bid.signals_for``), because "what happened the last time we bid on something like this" is
+    bid/no-bid evidence before it is anything else.
+
+    ``exclude_set_id`` keeps the tender being briefed out of its own history. Counts cover every
+    resolved tender; the most recent one is carried in full — status, the human's outcome notes,
+    and the lessons filed on it — because one concrete story a person can open outranks a
+    win-rate, and a win-rate is precisely the score the bid module refuses to compute.
+    """
+    exclude = run_ref_for(exclude_set_id) if exclude_set_id else ""
+    conn = bridge_conn()
+    try:
+        if not _table_exists(conn, "bridge_tender_outcomes"):
+            return {"won": 0, "lost": 0, "most_recent": None}
+        # rowid breaks the tie two same-second decisions leave in `decided_at` (ISO seconds) —
+        # without it "most recent" is whichever row the engine happens to return first.
+        rows = conn.execute(
+            "SELECT * FROM bridge_tender_outcomes WHERE status IN (?, ?) AND set_id != ? "
+            "ORDER BY decided_at DESC, rowid DESC",
+            (WON, LOST, exclude),
+        ).fetchall()
+        if not rows:
+            return {"won": 0, "lost": 0, "most_recent": None}
+        outcomes = [_outcome_row(row) for row in rows]
+        latest = dict(outcomes[0])
+        lesson_rows = []
+        if _table_exists(conn, "bridge_tender_lessons"):
+            lesson_rows = conn.execute(
+                "SELECT * FROM bridge_tender_lessons WHERE set_id = ? ORDER BY id",
+                (latest["set_id"],),
+            ).fetchall()
+        latest["lessons"] = [_lesson_row(row) for row in lesson_rows]
+        return {
+            "won": sum(1 for o in outcomes if o["status"] == WON),
+            "lost": sum(1 for o in outcomes if o["status"] == LOST),
+            "most_recent": latest,
+        }
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # The feedback loop — feed a won/lost outcome into the EXISTING benchmark corpus (nodes 52–53)
 # ---------------------------------------------------------------------------

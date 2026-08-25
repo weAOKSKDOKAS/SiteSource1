@@ -43,7 +43,7 @@ class TestTheBrief:
         body = client.get(f"{BASE}/{SET}/bid").json()
         assert body["set_id"] == run_ref_for(SET)
         assert set(body["signals"]) == {"deadline", "open_clarifications", "review_approved",
-                                        "departures", "scope_gaps", "coverage"}
+                                        "departures", "scope_gaps", "coverage", "track_record"}
         assert body["recommendation"]["verdict"] in {"bid", "clarify"}
         assert body["recommendation"]["reasons"]
         assert body["decision"] is None
