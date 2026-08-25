@@ -114,7 +114,7 @@ function Result({
       </div>
       {data.unread.length > 0 && (
         <div className="mt-2 rounded-cb-card bg-cb-page px-3 py-2">
-          <div className="font-cb-mono text-[9px] font-semibold tracking-cb-chip text-cb-faint">
+          <div className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-faint">
             NOT READ
           </div>
           {data.unread.map((line) => (
@@ -146,7 +146,7 @@ function ReadingCard({
           {reading.station}
         </span>
         {reading.sheet && (
-          <span className="font-cb-mono text-[9px] text-cb-faint">{reading.sheet}</span>
+          <span className="font-cb-mono text-[10px] text-cb-faint">{reading.sheet}</span>
         )}
       </button>
       <p className="font-cb-sans text-[10px] leading-[1.45] text-cb-body">{reading.summary}</p>
@@ -154,12 +154,12 @@ function ReadingCard({
         <FeatureLine key={i} feature={feature} />
       ))}
       {reading.could_not_read && (
-        <p className="font-cb-sans text-[9.5px] italic leading-[1.45] text-cb-muted">
+        <p className="font-cb-sans text-[10px] italic leading-[1.45] text-cb-muted">
           Could not read: {reading.could_not_read}
         </p>
       )}
       {reading.problems.map((problem) => (
-        <p key={problem} className="font-cb-sans text-[9.5px] leading-[1.45] text-cb-bad-dark">
+        <p key={problem} className="font-cb-sans text-[10px] leading-[1.45] text-cb-bad-dark">
           {problem}
         </p>
       ))}
@@ -172,7 +172,7 @@ function FeatureLine({ feature }: { feature: DrawnFeature }) {
   return (
     <div className="rounded-cb-chip bg-cb-surface px-2 py-1.5">
       <div className="flex items-center gap-1.5">
-        <span className="font-cb-mono text-[9px] font-semibold tracking-cb-chip text-cb-faint">
+        <span className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-faint">
           {kind.toUpperCase()}
         </span>
         {feature.printed_name && (
@@ -182,7 +182,7 @@ function FeatureLine({ feature }: { feature: DrawnFeature }) {
         )}
         <span
           className={cx(
-            "ml-auto rounded-cb-chip px-1 py-0.5 font-cb-mono text-[8.5px] font-semibold",
+            "ml-auto rounded-cb-chip px-1 py-0.5 font-cb-mono text-[10px] font-semibold",
             CONFIDENCE_TONE[feature.confidence] ?? CONFIDENCE_TONE.low,
           )}
         >
@@ -193,10 +193,10 @@ function FeatureLine({ feature }: { feature: DrawnFeature }) {
         {feature.what_is_drawn}
       </p>
       {feature.where && (
-        <p className="font-cb-sans text-[9.5px] leading-[1.4] text-cb-muted">{feature.where}</p>
+        <p className="font-cb-sans text-[10px] leading-[1.4] text-cb-muted">{feature.where}</p>
       )}
       {feature.why_it_might_matter && (
-        <p className="mt-0.5 font-cb-sans text-[9.5px] leading-[1.4] text-cb-muted">
+        <p className="mt-0.5 font-cb-sans text-[10px] leading-[1.4] text-cb-muted">
           {feature.why_it_might_matter}
         </p>
       )}

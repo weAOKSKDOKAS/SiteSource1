@@ -768,7 +768,7 @@ function StrategyCard({
           {strategy.label}
         </span>
         {cheapest && (
-          <span className="rounded-cb-chip bg-cb-ok px-1.5 py-0.5 font-cb-mono text-[9px] font-semibold tracking-cb-chip text-white">
+          <span className="rounded-cb-chip bg-cb-ok px-1.5 py-0.5 font-cb-mono text-[10px] font-semibold tracking-cb-chip text-white">
             CHEAPEST
           </span>
         )}

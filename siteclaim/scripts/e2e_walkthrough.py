@@ -294,6 +294,77 @@ def stage_costing():
     check("F6 the costing workbook exports", book.status_code == 200 and book.content[:2] == b"PK",
           f"{book.status_code} {len(book.content)}b")
 
+    # F7 — the mobilisation comparison: the classes the human set on the holes above FLOW into a
+    # costed set of deployment strategies. This is the seam that connects Site (where holes are
+    # classed) to the money (where a strategy is priced), so the walkthrough asserts it explicitly.
+    mob = c.get(f"/client-boq/costing/{SET}/mobilisation").json()
+    strategies = mob.get("strategies") or []
+    keys = {s.get("key") for s in strategies}
+    check("F7 the mobilisation comparison prices deployment strategies",
+          len(strategies) >= 2 and all(s.get("cost") is not None for s in strategies),
+          f"keys={sorted(keys)}")
+    check("F7b the cheapest usable strategy is marked, not chosen",
+          bool(mob.get("cheapest_key")) and (mob.get("cheapest") or {}).get("key") == mob.get("cheapest_key"),
+          f"cheapest={mob.get('cheapest_key')}")
+    # Every hole is classed (80 A, 11 B) — so the split-by-access strategy is available. That it
+    # appears is proof the per-hole classing reached the strategy layer.
+    check("F7c the human's classes surface a split-by-access strategy",
+          "split_by_access" in keys, f"keys={sorted(keys)}")
+    # It is a PROPOSAL: the strategy carries a rig/mobilisation count, and confirming one is the
+    # SAME programme-choice act F4 already exercised — the mobilisation surface has no writer of
+    # its own, so the split reads back as a costed candidate and nothing more.
+    split = next((s for s in strategies if s.get("key") == "split_by_access"), {})
+    check("F7d a strategy is a costed rig+mobilisation proposal (two classes → two spreads)",
+          split.get("rigs", 0) >= 2 and split.get("mobilisations", 0) >= 2 and
+          split.get("cost") is not None,
+          f"split rigs={split.get('rigs')} mob={split.get('mobilisations')} cost={split.get('cost')}")
+
+    # F8 — the AI reads the DRAWING around each hole for access evidence. This is the other seam
+    # the mobilisation story rests on: register a location sheet (two grid marks + the north
+    # arrow), and every located hole's plan window is rendered and read for what is drawn near it —
+    # a road by name, a track, contour tightness — and NEVER an access class. Proves the whole
+    # crop→read chain end to end: parts on disk → placed hole → rendered window → cited features.
+    parts_list = c.get(f"/client-boq/ingest/parts/{SET}").json().get("parts") or []
+    check("F8 there is an ingested part to register a drawing sheet against", bool(parts_list),
+          f"parts={len(parts_list)}")
+    if parts_list:
+        drg = parts_list[0]
+        start_page = int((drg.get("pages") or "1-1").split("-")[0])
+        # Isotropic marks that bracket the 91 holes (E 828000–829400, N 838200–838900): north-up,
+        # so a higher northing sits higher on the sheet (a smaller y).
+        registration = {
+            "sheet": "60740338/GI/E2E-201", "part_id": drg["part_id"], "page": start_page,
+            "north": "up", "aspect": 1.0,
+            "marks": [
+                {"easting": 827_500.0, "northing": 837_800.0, "x": 0.1, "y": 0.9,
+                 "label": "827500E 837800N"},
+                {"easting": 830_000.0, "northing": 840_300.0, "x": 0.9, "y": 0.1,
+                 "label": "830000E 840300N"},
+            ],
+        }
+        saved_reg = c.post("/client-boq/site/registration", headers={"X-CBOQ-Actor": "E2E"},
+                           json={"set_id": SET, "registration": registration, "confirm": True})
+        reg_body = body_or(saved_reg)
+        check("F8a the location sheet registers with no problems (the 2% isotropy check passes)",
+              saved_reg.status_code == 200 and not (reg_body.get("registration") or {}).get("problems"),
+              f"{saved_reg.status_code} {json.dumps(reg_body.get('registration', {}).get('problems'))[:120]}")
+        read = c.post(f"/client-boq/site/{SET}/access/read").json()
+        readings = read.get("readings") or []
+        check("F8b the AI reads the drawing window around the located holes",
+              len(readings) >= 1 and not read.get("waiting_on"),
+              f"readings={len(readings)} waiting={read.get('waiting_on')}")
+        # The DEMO fixture is the real recon: a named road, and a name that runs off the crop and is
+        # left blank rather than guessed. Both must survive to the reading.
+        first = readings[0] if readings else {}
+        names = [f.get("printed_name") for f in (first.get("features") or []) if f.get("printed_name")]
+        classes_in_read = [f.get("access_class") for f in (first.get("features") or [])
+                           if "access_class" in f]
+        check("F8c a reading carries cited drawn features and their printed names",
+              bool(names), f"names={names}")
+        check("F8d the reader states NO access class — that stays the estimator's",
+              classes_in_read == [] and "access_class" not in first,
+              f"classes_in_read={classes_in_read}")
+
 
 # ---------------------------------------------------------------- G. SUBLET: REPLY -> LEVEL -> AWARD
 def stage_sublet(route_info) -> None:
