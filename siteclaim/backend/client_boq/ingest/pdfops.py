@@ -729,6 +729,41 @@ def render_page(data: bytes, page: int, dpi: int = DEFAULT_RENDER_DPI) -> Option
         return None
 
 
+def render_crop(data: bytes, page: int, box: tuple[float, float, float, float],
+                dpi: int = MAX_RENDER_DPI) -> Optional[bytes]:
+    """Rasterise one rectangular WINDOW of a 1-based page to PNG bytes. None when the page is absent.
+
+    ``box`` is ``(x0, y0, x1, y1)`` in PAGE FRACTIONS (0–1), the same units :class:`georef.CropBox`
+    produces — so a per-hole window computed by arithmetic renders straight to a picture without a
+    second coordinate system in between. The box is clamped to the page: a window that runs off the
+    edge (a hole near the sheet border) renders the part that is on the page rather than failing, and
+    the caller already knows it clipped. Rendered at full DPI because a 100 m window is a small slice
+    that a person, or a model, needs to see the contour lines and the road annotation on.
+    """
+    import fitz  # PyMuPDF — lazy
+
+    if not data or page < 1:
+        return None
+    try:
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            if page > len(doc):
+                return None
+            target = doc[page - 1]
+            rect = target.rect
+            x0 = rect.x0 + max(0.0, min(1.0, box[0])) * rect.width
+            y0 = rect.y0 + max(0.0, min(1.0, box[1])) * rect.height
+            x1 = rect.x0 + max(0.0, min(1.0, box[2])) * rect.width
+            y1 = rect.y0 + max(0.0, min(1.0, box[3])) * rect.height
+            if x1 <= x0 or y1 <= y0:
+                return None
+            clip = fitz.Rect(x0, y0, x1, y1)
+            dpi = max(MIN_RENDER_DPI, min(int(dpi or MAX_RENDER_DPI), MAX_RENDER_DPI))
+            pixmap = target.get_pixmap(dpi=dpi, clip=clip)
+            return pixmap.tobytes("png")
+    except Exception:  # noqa: BLE001 — an unrenderable window is a skip, not a crash
+        return None
+
+
 #: How much of the sheet's height the header strip is worth carrying into every band. The column
 #: headings live at the top of the table and a band without them is a grid of numbers whose columns
 #: nobody can name — so every band gets the top of the sheet stacked above its own slice.

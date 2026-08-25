@@ -47,8 +47,10 @@ from client_boq.boq import costing_workbook as boq_costing_workbook
 from client_boq.boq import coverage as boq_coverage
 from client_boq.boq import derive as boq_derive
 from client_boq.boq import diff as boq_diff
+from client_boq.boq import drawing_access as boq_drawing_access
 from client_boq.boq import empirical as boq_empirical
 from client_boq.boq import hk1980 as boq_hk1980
+from client_boq.boq import mobilisation as boq_mobilisation
 from client_boq.boq import optimiser as boq_optimiser
 from client_boq.boq import docmap as boq_docmap
 from client_boq.boq import model as boq_model
@@ -5065,6 +5067,84 @@ def get_nearest_roads(set_id: str) -> dict:
     return {"set_id": set_id, **reading.model_dump()}
 
 
+def _drawing_crop_png(conn, set_id: str, registration, easting: float, northing: float,
+                      window_m: float) -> Optional[bytes]:
+    """Render the drawing WINDOW around one hole to a PNG — the picture the reader reads.
+
+    ``registration.page`` is source-document numbering; the part's PDF starts at ``spec.start``, so
+    the page inside the part is ``page - start + 1`` (the same conversion the pane render uses). A
+    part whose file left the disk, or a box off the page, returns ``None`` and the caller notes it
+    rather than fabricating an observation for a hole nobody could see.
+    """
+    box = registration.crop(easting, northing, window_m=window_m)
+    for spec, path, _ctx in store.load_parts(conn, set_id):
+        if spec.part_id != registration.part_id or not path:
+            continue
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return None
+        return boq_pdfops.render_crop(
+            data, registration.page - spec.start + 1,
+            (box.x0, box.y0, box.x1, box.y1))
+    return None
+
+
+@router.post("/site/{set_id}/access/read")
+def post_read_drawing_access(set_id: str, window_m: float = boq_georef.DEFAULT_WINDOW_M) -> dict:
+    """Read the drawing around each located hole for ACCESS EVIDENCE — a proposal; **saves nothing.**
+
+    For every hole that lands on a registered, usable sheet, the 100 m window the Holes screen
+    already shows is rendered and handed to a vision model, which reports WHAT IS DRAWN around the
+    hole — the nearest road or track by name, footpaths, contour tightness, a watercourse — and
+    NEVER an access class. The class stays the estimator's, on the evidence this puts in front of
+    them; the reader is one more line beside the map tile and the road distance.
+
+    A hole with no registered sheet, or whose drawing file is gone, is named in ``unread`` rather
+    than read from nothing. DEMO returns the baked reading per hole, fully offline.
+    """
+    conn = store.get_conn()
+    try:
+        schedule, _meta = store.load_station_schedule(conn, set_id)
+        if schedule is None:
+            return {"set_id": set_id, "readings": [], "unread": [],
+                    "waiting_on": "the station schedule has not been read yet — there are no holes "
+                                  "to place on a drawing"}
+        registrations = store.load_sheet_registrations(conn, set_id)
+        if not any(r.usable() for r in registrations):
+            return {"set_id": set_id, "readings": [], "unread": [],
+                    "waiting_on": "no drawing sheet is registered yet — register a location plan "
+                                  "(two grid marks and the north arrow) so each hole can be placed "
+                                  "on it and its window read"}
+        located = [s for s in schedule.stations
+                   if s.easting is not None and s.northing is not None]
+        readings: list[dict] = []
+        unread: list[str] = []
+        for stn in located:
+            home = boq_georef.sheet_for(stn.easting, stn.northing, registrations)
+            if home is None:
+                unread.append(f"{stn.station}: on no registered sheet")
+                continue
+            png = _drawing_crop_png(conn, set_id, home, stn.easting, stn.northing, window_m)
+            if not png:
+                unread.append(f"{stn.station}: its drawing window could not be rendered "
+                              f"(the sheet's file may be missing)")
+                continue
+            reading = boq_drawing_access.read_crop(png, stn.station)
+            entry = reading.model_dump()
+            entry["summary"] = reading.summary()
+            entry["sheet"] = home.sheet
+            readings.append(entry)
+    finally:
+        conn.close()
+    return {
+        "set_id": set_id, "window_m": window_m,
+        "readings": readings, "unread": unread,
+        "headline": (f"read the drawing window around {len(readings)} hole(s)"
+                     + (f"; {len(unread)} could not be placed or rendered" if unread else "")),
+    }
+
+
 @router.get("/site/{set_id}/approach/{station}")
 def get_approach(set_id: str, station: str) -> dict:
     """How a crew would reach ONE hole — drafted from the road data, decided by nobody.
@@ -6700,6 +6780,42 @@ def get_costing(set_id: str, rev: Optional[int] = None) -> dict:
         },
         **_model_declarations(parts["model"]),
     }
+
+
+@router.get("/costing/{set_id}/mobilisation")
+def get_mobilisation(set_id: str, rev: Optional[int] = None,
+                     radius_m: float = 250.0) -> dict:
+    """The mobilisation strategy comparison — a PROPOSAL, priced through the rig-curve's own path.
+
+    Reads where the holes are (the confirmed take-off), how they cluster, and the classes a human
+    has decided, and lays out a few honest ways to deploy the spreads, each costed with
+    :func:`optimiser.option_for`. It decides nothing: the cheapest usable strategy is marked, and
+    confirming one is the estimator's act through the ProgrammeChoice this screen already carries.
+    A tender with no confirmed take-off gets a named waiting state, not an empty answer.
+    """
+    conn = store.get_conn()
+    try:
+        schedule, _meta = store.load_station_schedule(conn, set_id)
+        if schedule is None:
+            return {"set_id": set_id, "strategies": [], "clusters": [],
+                    "waiting_on": "the station schedule has not been read yet — the mobilisation "
+                                  "strategy needs to know where the holes are"}
+        station_classes = {name: (row.get("access_class") or "")
+                           for name, row in store.load_station_classes(conn, set_id).items()}
+        try:
+            parts = _costing(conn, set_id, rev)
+        except HTTPException:
+            parts = None
+    finally:
+        conn.close()
+    if parts is None:
+        return {"set_id": set_id, "strategies": [], "clusters": [],
+                "waiting_on": "no priced bill yet — a strategy is only meaningful once the "
+                              "programme prices, so import the bill first"}
+    comparison = boq_mobilisation.compare(
+        schedule, station_classes, parts["band_programme"], parts["model"], radius_m=radius_m)
+    return {"set_id": set_id, **comparison.model_dump(), "cheapest": (
+        comparison.cheapest().model_dump() if comparison.cheapest() else None)}
 
 
 @router.post("/costing/programme-choice")

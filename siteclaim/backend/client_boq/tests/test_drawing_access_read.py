@@ -7,6 +7,7 @@ reader holds — a class from a picture would be believed, and it would be a gue
 
 from __future__ import annotations
 
+import io
 import json
 import pathlib
 
@@ -104,3 +105,46 @@ class TestTheSummaryLine:
 
     def test_nothing_drawn_says_so(self):
         assert "nothing worth noting" in da.CropReading(station="BH1").summary()
+
+
+class TestRenderCropPixels:
+    """render_crop turns a georef CropBox (page fractions) straight into the picture the reader
+    reads. Proven on a synthetic page so the pixel path — clip rect, clamping — is exercised without
+    a live model."""
+
+    def _pdf(self):
+        fitz = pytest.importorskip("fitz")
+        doc = fitz.open()
+        page = doc.new_page(width=1000, height=800)  # 1000x800 pt
+        page.draw_rect(fitz.Rect(400, 300, 600, 500))  # a box in the middle
+        data = doc.tobytes()
+        doc.close()
+        return data
+
+    def test_a_centre_window_renders_to_png_of_the_right_region(self):
+        from PIL import Image  # noqa: F401  (pillow is a test dep via openpyxl chain)
+        from client_boq.ingest import pdfops
+
+        png = pdfops.render_crop(self._pdf(), 1, (0.4, 0.375, 0.6, 0.625))
+        assert png and png[:8] == b"\x89PNG\r\n\x1a\n"
+        img = Image.open(io.BytesIO(png))
+        # 0.2 of 1000 pt wide, 0.25 of 800 pt tall -> a 200x200 pt window, square-ish.
+        assert img.width > 100 and img.height > 100
+
+    def test_a_box_off_the_page_clamps_rather_than_failing(self):
+        from client_boq.ingest import pdfops
+
+        # A window centred at the top-left corner runs off the page; it should still render the
+        # part that is on the page.
+        png = pdfops.render_crop(self._pdf(), 1, (-0.1, -0.1, 0.1, 0.1))
+        assert png and png[:8] == b"\x89PNG\r\n\x1a\n"
+
+    def test_an_inverted_or_empty_box_is_none_not_a_crash(self):
+        from client_boq.ingest import pdfops
+
+        assert pdfops.render_crop(self._pdf(), 1, (0.6, 0.6, 0.4, 0.4)) is None
+
+    def test_a_missing_page_is_none(self):
+        from client_boq.ingest import pdfops
+
+        assert pdfops.render_crop(self._pdf(), 9, (0.1, 0.1, 0.2, 0.2)) is None
