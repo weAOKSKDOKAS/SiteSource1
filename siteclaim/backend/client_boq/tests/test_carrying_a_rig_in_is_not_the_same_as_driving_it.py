@@ -185,6 +185,17 @@ class TestATypoIsRefusedRatherThanStored:
         from api import app
         return TestClient(app)
 
+    @pytest.fixture
+    def scheduled(self, client):
+        """FIXTURE EXTENDED: a group may now only name stations on a settled take-off (a group
+        naming a station nobody measured is a claim about nothing), so the holes these tests
+        group must exist first. The transport rule under test is unchanged."""
+        body = {"set_id": "technopole-gi", "schedule": {"stations": [
+            {"station": "BH2", "easting": 828300.0, "northing": 838400.0, "soil_m": 30.0},
+            {"station": "BH3", "easting": 828500.0, "northing": 838600.0, "soil_m": 25.0},
+        ]}}
+        assert client.post("/client-boq/site/schedule", json=body).status_code == 200
+
     def test_an_unknown_way_of_getting_there_is_a_422(self, client):
         reply = client.post("/client-boq/site/group", json={
             "set_id": "technopole-gi", "group_id": "g1",
@@ -195,13 +206,13 @@ class TestATypoIsRefusedRatherThanStored:
         for known in ("vehicle", "manual", "air"):
             assert known in detail
 
-    def test_blank_is_allowed_because_nobody_has_decided_yet(self, client):
+    def test_blank_is_allowed_because_nobody_has_decided_yet(self, client, scheduled):
         assert client.post("/client-boq/site/group", json={
             "set_id": "technopole-gi", "group_id": "g2",
             "group": {"label": "road", "stations": ["BH2"], "transport": ""},
         }).status_code == 200
 
-    def test_a_known_one_round_trips_with_its_costs(self, client):
+    def test_a_known_one_round_trips_with_its_costs(self, client, scheduled):
         assert client.post("/client-boq/site/group", json={
             "set_id": "technopole-gi", "group_id": "g3",
             "group": {"label": "hill", "stations": ["BH3"], "transport": "manual",

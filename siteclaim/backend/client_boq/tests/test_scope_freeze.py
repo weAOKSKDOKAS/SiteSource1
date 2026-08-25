@@ -61,12 +61,15 @@ def scoped(client: TestClient):
     confirmable = next(i for i in items if i["status"] != "citation_failed")
     queryable = next(i for i in items if i["item"] != confirmable["item"])
 
+    # FIXTURE EXTENDED: every remaining line is dismissed, because the register can no longer
+    # close with lines still carrying machine status. The confirmed departure and the open query
+    # this file is about are unchanged.
+    decisions = {str(i["item"]): "dismissed" for i in items}
+    decisions[str(confirmable["item"])] = "confirmed"
+    decisions[str(queryable["item"])] = "query"
     client.post("/client-boq/review/approve", json={
         "set_id": set_id,
-        "decisions": {
-            str(confirmable["item"]): "confirmed",
-            str(queryable["item"]): "query",
-        },
+        "decisions": decisions,
         "approved": True,
     })
     client.post("/client-boq/estimate/scope", json={"set_id": set_id})

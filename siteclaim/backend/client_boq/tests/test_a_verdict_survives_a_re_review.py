@@ -164,6 +164,26 @@ def test_no_previous_register_carries_nothing_and_reports_nothing():
 
 
 # -- the gate ----------------------------------------------------------------------------------------
+#
+# FIXTURES EXTENDED (ruled): the approval is now bound to the basis it signed — parts, parse,
+# criteria and findings hash — so an approval recorded before any review ever ran signs an empty
+# basis and correctly reads stale the moment a real parse lands. These two tests therefore run
+# the review FIRST to establish the basis, record the verdict through the store, approve against
+# that basis, and only then re-run. The assertions are the ones this file always made.
+def _decide_and_approve(set_id: str, decided_by: str = "R. Lam") -> None:
+    """Confirm every line of the STORED register and approve against the current basis."""
+    conn = store.get_conn()
+    try:
+        register = store.load_register(conn, set_id)
+        for item in register.items:
+            item.status = models.STATUS_CONFIRMED
+            item.decided_by = decided_by
+        store.save_register(conn, register)
+        store.set_review_approved(conn, set_id, True)
+    finally:
+        conn.close()
+
+
 def test_a_re_review_that_loses_a_verdict_re_opens_the_gate(monkeypatch, tmp_path):
     """The register the human approved is not this register, so the sign-off does not describe it.
 
@@ -172,13 +192,10 @@ def test_a_re_review_that_loses_a_verdict_re_opens_the_gate(monkeypatch, tmp_pat
     """
     from client_boq.review import run as run_mod
 
-    conn = store.get_conn()
-    try:
-        store.save_register(conn, _reg(_item("99.9", "C-09", status=models.STATUS_CONFIRMED,
-                                             decided_by="R. Lam")))
-        store.set_review_approved(conn, "nd-2025-04", True)
-    finally:
-        conn.close()
+    monkeypatch.setattr(run_mod.s07_register, "assemble_register",
+                        lambda *a, **kw: _reg(_item("99.9", "C-09")))
+    run_mod.run_review([("terms.pdf", "application/pdf", b"%PDF-1.4 terms")], set_id="nd-2025-04")
+    _decide_and_approve("nd-2025-04")
 
     notes: list[str] = []
     monkeypatch.setattr(run_mod.s07_register, "assemble_register",
@@ -204,17 +221,12 @@ def test_a_re_review_that_carries_everything_leaves_the_gate_alone(monkeypatch, 
     """
     from client_boq.review import run as run_mod
 
-    conn = store.get_conn()
-    try:
-        store.save_register(conn, _reg(_item("", "C-01", status=models.STATUS_CONFIRMED,
-                                             decided_by="R. Lam")))
-        store.set_review_approved(conn, "nd-2025-04", True)
-    finally:
-        conn.close()
-
-    notes: list[str] = []
     monkeypatch.setattr(run_mod.s07_register, "assemble_register",
                         lambda *a, **kw: _reg(_item("", "C-01")))
+    run_mod.run_review([("terms.pdf", "application/pdf", b"%PDF-1.4 terms")], set_id="nd-2025-04")
+    _decide_and_approve("nd-2025-04")
+
+    notes: list[str] = []
     register = run_mod.run_review([("terms.pdf", "application/pdf", b"%PDF-1.4 terms")],
                                   set_id="nd-2025-04", on_note=notes.append)
 

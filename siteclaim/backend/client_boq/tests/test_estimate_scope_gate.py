@@ -18,6 +18,14 @@ def _run_review(client: TestClient) -> dict:
     return resp.json()["result"]
 
 
+
+def _decide_all(client, set_id: str) -> dict:
+    """FIXTURE EXTENSION: the register can no longer close with lines still carrying machine
+    status (omission is not an approval decision), so tests that only care about the gate
+    dismiss every line."""
+    items = client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
+    return {str(i["item"]): "dismissed" for i in items}
+
 def test_scope_and_run_gate_matrix_with_wiring_and_amendment() -> None:
     client = _client()
     result = _run_review(client)
@@ -28,11 +36,15 @@ def test_scope_and_run_gate_matrix_with_wiring_and_amendment() -> None:
     assert client.post("/client-boq/estimate/scope", json={"set_id": set_id}).status_code == 409
 
     # Approve the review, confirming a rule_flagged departure and dismissing a candidate one.
+    # FIXTURE EXTENDED: every other line is dismissed too — the register can no longer close
+    # with lines still carrying machine status.
     confirmed = next(d for d in items if d["criterion_id"] == "TP-04")     # rule_flagged
     dismissed = next(d for d in items if d["criterion_id"] == "SQD-06")    # candidate
+    decisions = {str(d["item"]): "dismissed" for d in items}
+    decisions[str(confirmed["item"])] = "confirmed"
     approve = client.post("/client-boq/review/approve", json={
         "set_id": set_id,
-        "decisions": {str(confirmed["item"]): "confirmed", str(dismissed["item"]): "dismissed"},
+        "decisions": decisions,
         "approved": True,
     })
     assert approve.status_code == 200
@@ -70,6 +82,7 @@ def test_scope_and_run_gate_matrix_with_wiring_and_amendment() -> None:
 def test_scope_approve_requires_a_draft_first() -> None:
     client = _client()
     set_id = _run_review(client)["set_id"]
-    client.post("/client-boq/review/approve", json={"set_id": set_id, "decisions": {}, "approved": True})
+    client.post("/client-boq/review/approve",
+                json={"set_id": set_id, "decisions": _decide_all(client, set_id), "approved": True})
     # No scope draft yet → approve 404s (cannot approve nothing).
     assert client.post("/client-boq/estimate/scope/approve", json={"set_id": set_id}).status_code == 404

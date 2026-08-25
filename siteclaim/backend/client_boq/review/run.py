@@ -205,11 +205,17 @@ def run_review(
         #
         # Verdicts are carried onto the lines they were ABOUT (not the positions they sat at), and
         # whatever cannot be carried is named. See `store.carry_human_decisions`.
+        # The RECORDED flag, not the basis-effective one. The approval is bound to the signed
+        # basis hash, so by this line the re-read's own writes (the parse landed above) may
+        # already make the standing sign-off read as stale — but the person must still be TOLD
+        # their sign-off was displaced and the flag formally cleared, and that is about whether a
+        # sign-off was standing at all, not whether it still matched.
+        was_approved = store.review_approval_state(conn, slug)["approval_recorded"]
         lost = store.carry_human_decisions(store.load_register(conn, slug), register)
         store.save_register(conn, register)
         store.save_register_artifact(ws, final_name, register)
         store.upsert_document_set(conn, set_id=slug, name=final_name, slug=slug, status="reviewed")
-        if lost and store.review_is_approved(conn, slug):
+        if lost and was_approved:
             # The register the human approved is not this register. Re-opening is the ONLY gate
             # move any stage may make, and only ever in this direction — approve stays the sole
             # writer of an APPROVAL. Leaving the flag up would let an unread departure schedule

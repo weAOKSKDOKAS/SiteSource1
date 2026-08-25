@@ -261,8 +261,11 @@ class TestTheUnbilledBuckets:
         assert len(raised.value.problems) == 2
 
     def test_a_settled_sweep_leaves_nowhere_empty(self):
+        # FIXTURE EXTENDED: a cost routed into pricing now needs an amount to count as settled —
+        # money routed to spread with no figure would price at nothing, silently.
         sweep = boq_unbilled.UnbilledSweep(costs=[
-            boq_unbilled.UnbilledCost(key="a", label="x", route=boq_unbilled.ROUTE_SPREAD)])
+            boq_unbilled.UnbilledCost(key="a", label="x", amount=1_000.0,
+                                      route=boq_unbilled.ROUTE_SPREAD)])
         assert sweep.settled()
         assert sweep.by_route()[boq_unbilled.ROUTE_NOWHERE] == []
 

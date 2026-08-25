@@ -16,6 +16,14 @@ from fastapi.testclient import TestClient
 fitz = pytest.importorskip("fitz")  # PyMuPDF
 
 
+
+def _decide_all(client, set_id: str) -> dict:
+    """FIXTURE EXTENSION: the register can no longer close with lines still carrying machine
+    status (omission is not an approval decision), so tests that only care about the gate
+    dismiss every line."""
+    items = client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
+    return {str(i["item"]): "dismissed" for i in items}
+
 @pytest.fixture
 def client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setenv("SITESOURCE_WORKDIR", str(tmp_path / "workspace"))
@@ -199,7 +207,8 @@ def test_the_gates_track_the_workflow_forward(client):
     assert gates() == {"manifest": True, "review": False, "scope": False}
 
     client.post("/client-boq/review/approve",
-                json={"set_id": set_id, "decisions": {}, "approved": True})
+                json={"set_id": set_id, "decisions": _decide_all(client, set_id),
+                      "approved": True})
     assert gates() == {"manifest": True, "review": True, "scope": False}
 
     client.post("/client-boq/estimate/scope", json={"set_id": set_id})
@@ -211,7 +220,8 @@ def test_a_priced_set_reports_its_price_in_the_list(client):
     set_id = _ingest(client)
     client.post("/client-boq/review/run", data={"project_name": "download-demo", "set_id": set_id})
     client.post("/client-boq/review/approve",
-                json={"set_id": set_id, "decisions": {}, "approved": True})
+                json={"set_id": set_id, "decisions": _decide_all(client, set_id),
+                      "approved": True})
     client.post("/client-boq/estimate/scope", json={"set_id": set_id})
     client.post("/client-boq/estimate/scope/approve", json={"set_id": set_id, "approved": True})
     client.post("/client-boq/estimate/run", json={"set_id": set_id})

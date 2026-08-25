@@ -98,8 +98,13 @@ def test_the_skip_says_which_category_decided_it():
 def test_a_contract_document_the_planner_mislabelled_is_still_read():
     notes: list[str] = []
     part = _part(category="pricing", abbr="SCC", title="Special Conditions of Contract")
-    _run([part], notes, contexts={part.part_id: _ctx("contract-conditions", part_id=part.part_id)})
-    assert notes == []                       # read, not skipped
+    parsed = _run([part], notes,
+                  contexts={part.part_id: _ctx("contract-conditions", part_id=part.part_id)})
+    # No SKIP note — the interpreter's reading put it in scope. The could-not-be-read note is
+    # expected here and is not this test's subject: these fixtures put no file on disk, and an
+    # in-scope part with no file is a recorded gap (ruled; the approval gate refuses it).
+    assert not any("NOT read" in n for n in notes), "read, not skipped"
+    assert any("01-scc" in gap for gap in parsed.unread), "in scope — its absent file is recorded"
 
 
 def test_a_set_of_only_bills_still_says_so_honestly():

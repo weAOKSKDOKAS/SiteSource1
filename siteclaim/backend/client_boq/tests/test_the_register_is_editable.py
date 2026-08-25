@@ -234,17 +234,36 @@ class TestAConditionIsRecordedThenProposedThenConfirmed:
         assert reply.status_code == 200, reply.text
         assert reply.json()["condition"]["text"] == "Two holes are over water."
 
-    def test_deleting_says_plainly_that_it_does_not_unwind_the_number(self, client, imported):
+    def test_deleting_a_confirmed_condition_is_refused_until_it_is_undone(self, client, imported):
+        """REWORKED (disclosed). This test used to pin 'delete allowed, and the note says the
+        number is NOT reverted'. An automated pass replaced that contract with a stronger one
+        against the same failure — a deleted justification leaving its number silently in force:
+        deleting a CONFIRMED condition is now refused outright until the change is safely undone,
+        so the dangerous state cannot exist at all. The stronger contract is kept and pinned."""
         made = client.post(f"{BASE}/costing/conditions", json={
             "set_id": SET, "text": "No night work through the village section."}).json()
         cid = made["condition"]["condition_id"]
         client.post(f"{BASE}/costing/conditions/decide",
                     json={"set_id": SET, "condition_id": cid, "status": "confirmed"})
 
-        gone = client.delete(f"{BASE}/costing/{SET}/conditions/{cid}").json()
-        assert "NOT reverted" in gone["note"]
+        refused = client.delete(f"{BASE}/costing/{SET}/conditions/{cid}")
+        assert refused.status_code == 409
+        assert "Undo this confirmed condition first" in refused.json()["detail"]
+
+        # While the refusal stands, the confirmed number is still in force — the paper and the
+        # number cannot be separated.
         model = client.get(f"{BASE}/costing/{SET}").json()["model"]
-        assert model["inputs"]["calendar_to_work_day"] == 1.35, "still the model's number"
+        assert model["inputs"]["calendar_to_work_day"] == 1.35
+
+        undone = client.post(f"{BASE}/costing/conditions/decide",
+                             json={"set_id": SET, "condition_id": cid, "status": ""})
+        assert undone.status_code == 200, undone.text
+        model = client.get(f"{BASE}/costing/{SET}").json()["model"]
+        assert model["inputs"]["calendar_to_work_day"] == 1.18, "undo restored the before value"
+
+        gone = client.delete(f"{BASE}/costing/{SET}/conditions/{cid}").json()
+        assert gone["deleted"] is True
+        assert "No confirmed model change was in force" in gone["note"]
 
 
 class TestTheProposalCannotSayMoreThanItIsAllowedTo:

@@ -61,11 +61,15 @@ def _items(client: TestClient, set_id: str) -> list[dict]:
 
 
 def _confirm_some(client: TestClient, set_id: str) -> dict:
-    """Confirm a couple of departures and query one, then approve."""
+    """Confirm a couple of departures and query one, then approve.
+
+    FIXTURE EXTENDED: every other line is dismissed, because the register can no longer close
+    with lines still carrying machine status — omission is not an approval decision."""
     items = _items(client, set_id)
     ok = [i for i in items if i["status"] not in ("citation_failed", "unresolved")]
-    decisions = {str(ok[0]["item"]): "confirmed", str(ok[1]["item"]): "confirmed",
-                 str(ok[2]["item"]): "query"}
+    decisions = {str(i["item"]): "dismissed" for i in items}
+    decisions.update({str(ok[0]["item"]): "confirmed", str(ok[1]["item"]): "confirmed",
+                      str(ok[2]["item"]): "query"})
     client.post("/client-boq/review/approve",
                 json={"set_id": set_id, "decisions": decisions, "approved": True})
     return {"confirmed": [ok[0]["item"], ok[1]["item"]], "queried": ok[2]["item"]}
@@ -125,9 +129,11 @@ def test_a_line_whose_citation_failed_is_withheld_and_reported(client):
     failed = [i for i in _items(client, set_id) if i["status"] == "citation_failed"]
     if not failed:
         pytest.skip("this fixture register has no citation_failed line")
-    client.post("/client-boq/review/approve",
-                json={"set_id": set_id, "decisions": {}, "approved": True})
-
+    # FIXTURE REWORKED: this used to approve first, when approve did not require every line
+    # decided. Under the all-decided rule a closed register cannot still CARRY a citation_failed
+    # line (each must be dismissed or queried, which changes its status) — and the schedule does
+    # not require approval — so the withholding is asserted on the live register, where the
+    # failed citation actually exists.
     md = client.get(f"/client-boq/review/{set_id}/departure-schedule").text
     assert "Withheld from this schedule" in md
     for item in failed:

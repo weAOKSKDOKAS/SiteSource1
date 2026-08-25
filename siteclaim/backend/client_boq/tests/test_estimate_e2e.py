@@ -31,9 +31,16 @@ def _run_review(client: TestClient) -> str:
 
 
 def _approve_review_scope(client: TestClient, set_id: str) -> None:
-    """Drive the two estimate gates: approve the review, draft the scope, approve the scope."""
+    """Drive the two estimate gates: approve the review, draft the scope, approve the scope.
+
+    FIXTURE EXTENDED: the register can no longer close with lines still carrying machine status
+    (omission is not an approval decision), so every line is dismissed here — these tests are
+    about the gates, not the verdicts."""
+    items = client.get(f"/client-boq/review/register/{set_id}").json()["register"]["items"]
+    decisions = {str(i["item"]): "dismissed" for i in items}
     assert client.post("/client-boq/review/approve",
-                       json={"set_id": set_id, "decisions": {}, "approved": True}).status_code == 200
+                       json={"set_id": set_id, "decisions": decisions,
+                             "approved": True}).status_code == 200
     assert client.post("/client-boq/estimate/scope", json={"set_id": set_id}).status_code == 200
     assert client.post("/client-boq/estimate/scope/approve",
                        json={"set_id": set_id, "approved": True}).status_code == 200
