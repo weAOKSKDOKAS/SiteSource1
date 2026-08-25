@@ -21,6 +21,7 @@ import type {
   Criterion,
   DepartureItem,
   DocumentRow,
+  GateState,
   Highlight,
   JobState,
   LocationVerdict,
@@ -123,6 +124,9 @@ export function RegisterTab({
   const [includeSpecs, setIncludeSpecs] = useState(false);
   /** The finished run's notes — chiefly which parts it did not read, and why. */
   const [runNotes, setRunNotes] = useState<string[]>([]);
+  /** The sign-off and the basis it signed. `basis_current: false` with a recorded approval is
+   *  the addendum case: somebody signed, then the accepted tender basis moved under them. */
+  const [gate, setGate] = useState<GateState | null>(null);
   const panes = usePanes("register", 224, 520, railOpen);
 
   // Current library is a legacy fallback. A real register carries the exact snapshot used by its
@@ -159,6 +163,12 @@ export function RegisterTab({
       .revisions(data.setId)
       .then((r) => setDocuments(r.documents))
       .catch(() => setDocuments([]));
+    // A failed read clears to null, which renders NO basis banner — a stale-sign-off warning
+    // that can fire on a fetch error would train people to click through the real one.
+    api
+      .gate(data.setId)
+      .then(setGate)
+      .catch(() => setGate(null));
   }, [data.setId, data.register]);
 
   // Seed the negotiation drafts from what is already stored, so reopening a dismissed line
@@ -779,6 +789,41 @@ export function RegisterTab({
             Undecided only
           </label>
         </div>
+
+        {/* THE SIGN-OFF THAT NO LONGER COVERS ITS BASIS. The approval is bound to the exact
+            parts, addenda, criteria and findings that were signed; an addendum accepted after
+            sign-off (or a re-read, or a repaired unread part) moves that basis, and the estimate
+            gate reads the old signature as open. Somebody has to be TOLD that — a gate that
+            silently reopened reads as the app losing their approval. */}
+        {gate?.approval_recorded && !gate.basis_current && (
+          <div className="flex-none border-b border-cb-amber bg-cb-brass-tint px-4 py-2.5">
+            <div className="flex items-start gap-2">
+              <span className="flex-none font-cb-mono text-[11px] text-cb-brass-text">⚠</span>
+              <div className="min-w-0 flex-1">
+                <div className="font-cb-mono text-[10px] font-semibold tracking-cb-label text-cb-brass-text">
+                  THE SIGN-OFF NO LONGER COVERS THE CURRENT DOCUMENTS
+                </div>
+                <p className="mt-1 font-cb-sans text-[11px] leading-[1.5] text-cb-brass-text">
+                  {gate.approved_by || "Somebody"} closed this register
+                  {gate.approved_at ? ` on ${gate.approved_at.slice(0, 10)}` : ""}, and the
+                  accepted tender basis has changed since — an addendum, a re-read, the criteria
+                  library, or a repaired unread part. The estimate gate treats the register as
+                  open until it is closed again against what is here now.
+                </p>
+                <button
+                  type="button"
+                  disabled={busy || running || open.length > 0}
+                  onClick={() => void closeRegister()}
+                  className="cb-press mt-1 font-cb-sans text-[10px] font-medium text-cb-brass-text underline underline-offset-2 disabled:no-underline disabled:opacity-60"
+                >
+                  {open.length > 0
+                    ? `${open.length} line(s) still need a verdict before it can close again`
+                    : "Close the register against the current basis"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* The single most confusing state in the app, said out loud. When the review returned
             its bundled sample instead of reading the upload, every citation is unlocatable and
