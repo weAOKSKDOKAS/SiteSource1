@@ -188,3 +188,109 @@ class TestChoosingBetweenSheets:
     def test_a_broken_registration_is_skipped_not_matched(self):
         assert sheet_for(825_100.0, 838_900.0, [SheetRegistration(sheet="bad"), SHEET]).sheet == \
             "60740338/GI/201"
+
+
+class TestARotatedSheet:
+    """The reference contract's location plans (GI/001..GI/016) are drawn NORTH-LEFT — the drawing
+    is landscape on a portrait page, so easting runs UP the page and northing runs to the LEFT.
+
+    This was found on the real 20-sheet pack: two grid marks off GI/001 fed to a north-up
+    registration were rejected as "the wrong way round", because the module assumed north is up.
+    Two marks alone cannot tell the four rotations apart — they fit the same four numbers — so the
+    north arrow decides, and these tests pin every cardinal layout by its own arithmetic.
+    """
+
+    # A north-LEFT sheet: higher easting sits higher up the page (smaller y), higher northing sits
+    # further left (smaller x). Clean numbers, a square page.
+    LEFT = SheetRegistration(
+        sheet="60740338/GI/001", part_id="09-DRG", page=2, north="left",
+        marks=[
+            GridMark(easting=826_000.0, northing=840_000.0, x=0.2, y=0.2),
+            GridMark(easting=825_600.0, northing=839_600.0, x=0.8, y=0.8),
+        ],
+    )
+
+    def test_it_is_usable_where_a_north_up_reading_of_it_was_refused(self):
+        assert self.LEFT.usable(), self.LEFT.problems()
+        # The same marks, mislabelled north-up, ARE refused — the orientation is doing real work.
+        as_up = self.LEFT.model_copy(update={"north": "up"})
+        assert not as_up.usable()
+
+    def test_a_mark_lands_back_on_itself(self):
+        for mark in self.LEFT.marks:
+            x, y = self.LEFT.locate(mark.easting, mark.northing)
+            assert (x, y) == pytest.approx((mark.x, mark.y))
+
+    def test_north_is_to_the_left(self):
+        # Higher northing -> smaller page x.
+        assert self.LEFT.locate(826_000.0, 840_000.0)[0] < self.LEFT.locate(826_000.0, 839_600.0)[0]
+
+    def test_east_is_up_the_page(self):
+        # Higher easting -> smaller page y.
+        assert self.LEFT.locate(826_000.0, 840_000.0)[1] < self.LEFT.locate(825_600.0, 840_000.0)[1]
+
+    def test_the_scale_is_isotropic_and_read_off_both_axes(self):
+        across, down = self.LEFT.metres_per_page()
+        assert across == pytest.approx(down)
+
+    def test_all_four_orientations_place_a_point_where_north_and_east_should_be(self):
+        # For each cardinal layout, build a registration whose marks are consistent with it, then
+        # confirm that moving north and moving east on the ground move the pin the way the arrow
+        # says. `q` = 0.001 page-fractions per metre over a 400 m diagonal = 0.4.
+        A = dict(easting=800_000.0, northing=830_000.0)
+        E1, N1 = 800_400.0, 830_400.0
+        # Second mark's page position, per orientation (A sits at 0.4, 0.4).
+        second_xy = {"up": (0.8, 0.0), "left": (0.0, 0.0), "down": (0.0, 0.8), "right": (0.8, 0.8)}
+        # What "+east" and "+north" should do to (x, y): a sign, or 0 for "unchanged".
+        want = {
+            "up": {"east": (+1, 0), "north": (0, -1)},
+            "left": {"east": (0, -1), "north": (-1, 0)},
+            "down": {"east": (-1, 0), "north": (0, +1)},
+            "right": {"east": (0, +1), "north": (+1, 0)},
+        }
+        for orient in ("up", "left", "down", "right"):
+            bx, by = second_xy[orient]
+            reg = SheetRegistration(north=orient, marks=[
+                GridMark(x=0.4, y=0.4, **A),
+                GridMark(easting=E1, northing=N1, x=bx, y=by),
+            ])
+            assert reg.usable(), (orient, reg.problems())
+            here = reg.locate(800_200.0, 830_200.0)
+            moves = {"east": reg.locate(800_300.0, 830_200.0),
+                     "north": reg.locate(800_200.0, 830_300.0)}
+            for move, (sx, sy) in want[orient].items():
+                got = moves[move]
+                for axis, sign, h, g in (("x", sx, here[0], got[0]), ("y", sy, here[1], got[1])):
+                    if sign > 0:
+                        assert g > h, (orient, move, axis)
+                    elif sign < 0:
+                        assert g < h, (orient, move, axis)
+                    else:
+                        assert g == pytest.approx(h), (orient, move, axis)
+
+
+class TestANonSquarePage:
+    """A drawing is isotropic in METRES; a rendered page is not square in pixels. The scale
+    cross-check has to divide out the page's own width/height ratio, or it rejects a correct
+    registration on any real render (the CEDD sheets render 1700x2200, aspect 0.773)."""
+
+    def _reg(self, aspect):
+        # 773 m across a page 0.773 as wide as it is tall == 1000 m down: isotropic in metres.
+        return SheetRegistration(
+            sheet="GI/xxx", aspect=aspect,
+            marks=[
+                GridMark(easting=825_000.0, northing=839_000.0, x=0.0, y=0.0),
+                GridMark(easting=825_773.0, northing=838_000.0, x=1.0, y=1.0),
+            ],
+        )
+
+    def test_a_wide_short_render_is_isotropic_once_the_aspect_is_known(self):
+        assert self._reg(aspect=0.773).usable()
+
+    def test_the_same_marks_read_as_skewed_if_the_page_is_assumed_square(self):
+        skewed = self._reg(aspect=1.0)
+        assert not skewed.usable()
+        assert "mistyped" in " ".join(skewed.problems())
+
+    def test_a_default_registration_is_a_square_page(self):
+        assert SheetRegistration().aspect == 1.0

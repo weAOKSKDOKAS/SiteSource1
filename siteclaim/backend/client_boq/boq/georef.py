@@ -38,7 +38,7 @@ away, since a drawing is isotropic and a mismatch means somebody mistyped a coor
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -79,6 +79,21 @@ class Placed(BaseModel):
     on_sheet: bool = True       # False when the point falls outside the page: it is on another sheet
 
 
+# WHICH SURVEY AXIS DRIVES EACH PAGE AXIS, and its sign, for a north arrow pointing to each page
+# edge. Page-x grows rightward, page-y grows DOWNWARD; easting grows east, northing grows north.
+# Read the "left" row: on a sheet drawn north-left (a landscape plan on a portrait page — the CEDD
+# GI location plans), page-x follows NORTHING decreasing (north is to the left), and page-y follows
+# EASTING decreasing (east is up the page). Two grid marks alone cannot tell "up" from "left" —
+# both orientations fit the same four numbers — so the arrow is read once and confirmed.
+_ORIENTATION: dict[str, tuple[str, float, str, float]] = {
+    #          x_axis  x_sign  y_axis  y_sign
+    "up":    ("E", 1.0, "N", -1.0),
+    "left":  ("N", -1.0, "E", -1.0),
+    "down":  ("E", -1.0, "N", 1.0),
+    "right": ("N", 1.0, "E", 1.0),
+}
+
+
 class SheetRegistration(BaseModel):
     """One drawing sheet, tied to the survey grid by two of its own printed marks."""
 
@@ -86,7 +101,24 @@ class SheetRegistration(BaseModel):
     part_id: str = ""           # the part the page lives in, so a caller can fetch the render
     page: int = 1
     marks: list[GridMark] = Field(default_factory=list)
+    #: Which page edge the sheet's north arrow points to. A GI location plan is commonly drawn
+    #: north-LEFT, and two marks cannot distinguish the four rotations, so the arrow decides. ``up``
+    #: is the plain-map convention and the historical behaviour — every prior registration reads as
+    #: ``up`` because that is the default.
+    north: Literal["up", "down", "left", "right"] = "up"
+    #: Page width ÷ height of the render the marks sit on. A drawing is isotropic in METRES, not in
+    #: page fractions, so the scale cross-check needs the page's own proportions. ``1.0`` is a
+    #: square page — the default and what a prior registration deserialises to.
+    aspect: float = 1.0
     confirmed_by: str = ""      # '' = proposed, not yet checked against the sheet by a person
+
+    # ------------------------------------------------------------------ orientation
+    def _axes(self) -> tuple[str, float, str, float]:
+        return _ORIENTATION[self.north]
+
+    @staticmethod
+    def _survey(mark: "GridMark", axis: str) -> float:
+        return mark.easting if axis == "E" else mark.northing
 
     # ------------------------------------------------------------------ checks
     def problems(self) -> list[str]:
@@ -101,22 +133,34 @@ class SheetRegistration(BaseModel):
                     f"it has {len(self.marks)}"]
 
         a, b = self.marks[0], self.marks[1]
+        x_axis, _x_sign, y_axis, _y_sign = self._axes()
         problems: list[str] = []
-        if a.easting == b.easting or a.x == b.x:
-            problems.append("both grid marks share an easting (or a page column) — "
-                            "they must differ across the page")
-        if a.northing == b.northing or a.y == b.y:
-            problems.append("both grid marks share a northing (or a page row) — "
-                            "they must differ down the page")
+        # The two marks must pin BOTH page axes: they have to differ in the survey axis that drives
+        # page-x and in the one that drives page-y (which axis is which depends on the rotation),
+        # and they must differ across and down the page.
+        if self._survey(a, x_axis) == self._survey(b, x_axis) or a.x == b.x:
+            problems.append(
+                f"both grid marks share {'an easting' if x_axis == 'E' else 'a northing'} "
+                "(or a page column) — they must differ across the page")
+        if self._survey(a, y_axis) == self._survey(b, y_axis) or a.y == b.y:
+            problems.append(
+                f"both grid marks share {'an easting' if y_axis == 'E' else 'a northing'} "
+                "(or a page row) — they must differ down the page")
         if problems:
             return problems
 
         across, down = self._metres_across(), self._metres_down()
         if across <= 0 or down <= 0:
-            return ["the grid marks are the wrong way round: page coordinates must increase "
-                    "eastward and northward must run up the page"]
+            return [f"the grid marks are the wrong way round for a north-{self.north} sheet: "
+                    "check the two marks against the sheet's north arrow — one of them, or the "
+                    "chosen orientation, does not match how the drawing is laid out"]
 
-        drift = abs(across - down) / max(across, down)
+        # Isotropy in METRES, not in page fractions: a drawing is the same scale both ways, but the
+        # page need not be square, so the metres-across (over the page WIDTH) is compared after
+        # dividing by the page's width/height ratio. On a square page (aspect 1) this is the plain
+        # across-vs-down check it has always been.
+        norm_across = across / self.aspect
+        drift = abs(norm_across - down) / max(norm_across, down)
         if drift > SCALE_TOLERANCE:
             problems.append(
                 f"the sheet reads {across:.1f} m across and {down:.1f} m down — a drawing is the "
@@ -128,15 +172,25 @@ class SheetRegistration(BaseModel):
         return not self.problems()
 
     # ------------------------------------------------------------------ the map
+    def _qx(self) -> float:
+        """Page-x fractions per metre along whichever survey axis drives x. Positive when valid."""
+        a, b = self.marks[0], self.marks[1]
+        x_axis, x_sign, _y_axis, _y_sign = self._axes()
+        return (b.x - a.x) / (x_sign * (self._survey(b, x_axis) - self._survey(a, x_axis)))
+
+    def _qy(self) -> float:
+        """Page-y fractions per metre along whichever survey axis drives y. Positive when valid."""
+        a, b = self.marks[0], self.marks[1]
+        _x_axis, _x_sign, y_axis, y_sign = self._axes()
+        return (b.y - a.y) / (y_sign * (self._survey(b, y_axis) - self._survey(a, y_axis)))
+
     def _metres_across(self) -> float:
         """Metres spanned by the full page width."""
-        a, b = self.marks[0], self.marks[1]
-        return (b.easting - a.easting) / (b.x - a.x)
+        return 1.0 / self._qx()
 
     def _metres_down(self) -> float:
-        """Metres spanned by the full page height. Positive: northing falls as y grows."""
-        a, b = self.marks[0], self.marks[1]
-        return (a.northing - b.northing) / (b.y - a.y)
+        """Metres spanned by the full page height."""
+        return 1.0 / self._qy()
 
     def metres_per_page(self) -> tuple[float, float]:
         """(across, down) in metres — what a tile window is measured against."""
@@ -144,11 +198,20 @@ class SheetRegistration(BaseModel):
         return self._metres_across(), self._metres_down()
 
     def locate(self, easting: float, northing: float) -> tuple[float, float]:
-        """Survey coordinates to page fractions. May fall outside 0–1; that is information."""
+        """Survey coordinates to page fractions. May fall outside 0–1; that is information.
+
+        The rotation is a swap of which survey axis drives which page axis (see ``_ORIENTATION``),
+        so this is the one affine form that covers all four cardinal layouts rather than the
+        north-up special case it used to be.
+        """
         self._require_usable()
         a = self.marks[0]
-        return (a.x + (easting - a.easting) / self._metres_across(),
-                a.y + (a.northing - northing) / self._metres_down())
+        x_axis, x_sign, y_axis, y_sign = self._axes()
+        sx = easting if x_axis == "E" else northing
+        sy = easting if y_axis == "E" else northing
+        dx = x_sign * (sx - self._survey(a, x_axis)) * self._qx()
+        dy = y_sign * (sy - self._survey(a, y_axis)) * self._qy()
+        return (a.x + dx, a.y + dy)
 
     def place(self, station: str, easting: float, northing: float) -> Placed:
         x, y = self.locate(easting, northing)
