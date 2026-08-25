@@ -289,6 +289,7 @@ directly. The 5 skips are the `requires_tesseract` tests and are the expected gr
 | `siteclaim/docs/client_boq/ui_inventory.md` | You are designing/building a client_boq frontend |
 | `siteclaim/docs/client_boq/build_backlog.md` | What is built, what is not, and every decision behind it |
 | `siteclaim/docs/client_boq/citation_locating.md` | You are touching citation verification, or building a document viewer |
+| `siteclaim/docs/client_boq/drawings_pack_recon.md` | **You are touching `georef`, the drawing-access reader, the station-schedule reader, or mobilisation.** The pixel-level read of the real 20-page ND/2025/04 drawings pack — the georef verdict (the sheets register, and the fitted transform matches `north="left"`), the access verdict (a triage not a plan, and why the reader carries no class/metre field), the 'E'/'N' mislettering on 4 of 16 sheets, and the schedule-parse traps |
 | `siteclaim/docs/client_boq/ui_build.md` | You are touching the client_boq frontend, the freeze gate, or the two-palette setup |
 | `workspace-tendering/design_handoff_client_boq/README.md` | The design source for that UI — every hex, size and copy string, with the reasoning |
 | `BUILD_PLAN.md` | Product strategy — phases A–D, what's a commodity vs the moat |
