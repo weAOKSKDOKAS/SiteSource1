@@ -93,7 +93,7 @@ def run_review(
     progress_cb: Optional[ProgressCB] = None,
     on_note: Optional[Callable[[str], None]] = None,
     count_cb: Optional[Callable[[int, int], None]] = None,
-    include_specifications: bool = True,
+    include_specifications: bool = False,
 ) -> DepartureRegister:
     """Run the review end to end and persist it. Returns the assembled, citation-checked register.
 
@@ -105,11 +105,12 @@ def run_review(
     today, which parts were not read for contractual positions, and whether the set contained a
     contractual document at all.
 
-    ``include_specifications`` reads the specification tree as well and defaults on. Specifications,
-    schedules and drawings can change scope, methodology, temporary works and mobilisation, so a
-    complete live tender review may not omit them merely to run faster. Turning it off is an
-    explicit partial-review choice and the deferred files are named in the notes. See
-    :func:`s01_ingest.skip_set` for why this remains a skip-list rather than an allow-list.
+    ``include_specifications`` reads the specification tree as well and defaults OFF (ruled — on
+    the reference pack the tree is ~150 appendix reads, mostly data). Specifications can change
+    scope, methodology, temporary works and mobilisation, so reading them is a real per-tender
+    choice: turn it on for the complete pass, and either way the deferred files are named in the
+    notes so a partial basis cannot pass for a complete one. See :func:`s01_ingest.skip_set` for
+    why this remains a skip-list rather than an allow-list.
     """
 
     def step(stage: str) -> None:

@@ -2218,7 +2218,7 @@ def get_ingest_download(set_id: str, include_source: bool = False) -> Response:
 # REVIEW — run (job in live, inline in DEMO), status, register
 # ---------------------------------------------------------------------------
 def _run_review_job(job_id: str, uploads: list[RawUpload], project_name: str,
-                    set_id: str = "", include_specifications: bool = True) -> None:
+                    set_id: str = "", include_specifications: bool = False) -> None:
     """Background worker: run the review and record progress/result/error on the job."""
     try:
         _begin(job_id, "ingesting")
@@ -2241,7 +2241,7 @@ def post_review_run(
     files: Optional[list[UploadFile]] = File(None),
     project_name: str = Form(""),
     set_id: str = Form(""),
-    include_specifications: bool = Form(True),
+    include_specifications: bool = Form(False),
 ) -> JobState:
     """Run REVIEW (s01→…→s08) over a document set. Live: kick off a background job and poll
     ``/review/status/{job_id}``. DEMO: run inline and return the register offline (no job, no
@@ -2254,9 +2254,11 @@ def post_review_run(
       split manifest has not been approved.
     * ``files`` — loose documents reviewed directly, for a single document with nothing to split.
 
-    ``include_specifications`` reads the specification tree too and defaults on: specifications,
-    schedules and drawings can change scope, methodology and mobilisation. Turning it off requests
-    a visibly partial run; every deferred part is named in the run's notes.
+    ``include_specifications`` reads the specification tree too and defaults OFF (ruled): on the
+    reference pack that tree is ~150 appendix reads, mostly data, and the register concerns the
+    conditions of contract. Specifications can still change scope, methodology and mobilisation,
+    so turning it on is the per-tender complete pass; either way every deferred part is named in
+    the run's notes, so a partial basis cannot pass for a complete one.
     """
     uploads: list[RawUpload] = [
         (f.filename or "document", f.content_type, f.file.read()) for f in (files or [])

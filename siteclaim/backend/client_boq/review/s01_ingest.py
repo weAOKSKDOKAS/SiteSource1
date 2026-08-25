@@ -168,12 +168,16 @@ NON_CONTRACTUAL_CATEGORIES = frozenset({"pricing", "drawings"})
 OPTIONAL_CATEGORIES = frozenset({"specifications"})
 
 
-def skip_set(*, include_specifications: bool = True) -> frozenset[str]:
+def skip_set(*, include_specifications: bool = False) -> frozenset[str]:
     """Which categories one review run will not read.
 
-    The default reads specifications because they can control how the priced work is performed.
-    A caller can explicitly defer them for a partial run; the ingestion stage names every deferred
-    part so the reduced basis cannot look like a complete review.
+    RULED: the default DEFERS specifications. An automated pass flipped this to read them, on the
+    true observation that a specification can control how the priced work is performed — but on
+    the reference pack that default is ~150 appendix reads (borehole logs and test schedules are
+    DATA), which turns a runnable review into an hours-long one nobody asked for. The honest
+    statement stays "usually not worth 150 calls", so reading them is the per-tender opt-in, the
+    deferral note names every deferred part, and the reduced basis cannot pass for a complete
+    review.
     """
     if include_specifications:
         return NON_CONTRACTUAL_CATEGORIES

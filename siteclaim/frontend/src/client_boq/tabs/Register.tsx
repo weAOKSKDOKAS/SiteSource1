@@ -120,7 +120,7 @@ export function RegisterTab({
   /** A complete review reads the specification tree: methodology, temporary works and drawings can
    *  change the price even when they are not conditions of contract. Turning this off is a visible
    *  partial-review choice, and the run names every deferred part. */
-  const [includeSpecs, setIncludeSpecs] = useState(true);
+  const [includeSpecs, setIncludeSpecs] = useState(false);
   /** The finished run's notes — chiefly which parts it did not read, and why. */
   const [runNotes, setRunNotes] = useState<string[]>([]);
   const panes = usePanes("register", 224, 520, railOpen);
@@ -491,8 +491,9 @@ export function RegisterTab({
               <Button variant="brass" onClick={runReview} disabled={running}>
                 Run the review
               </Button>
-              {/* A complete run is checked by default. The switch remains so an operator can make a
-                  deliberate, visibly partial pass when turnaround matters. */}
+              {/* Specifications are DEFERRED by default (ruled): on a real pack they are ~150
+                  appendix reads, mostly data. Ticking this is the per-tender complete pass; a
+                  deferred run names every deferred part in its notes. */}
               <label className="flex items-center gap-1.5 font-cb-sans text-[10px] text-cb-muted">
                 <input
                   type="checkbox"

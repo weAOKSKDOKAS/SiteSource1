@@ -799,10 +799,11 @@ export const api = {
     }>(`/ingest/${setId}/locate`, { quote, prefer_part_id: preferPartId ?? "" }),
 
   // --- review --------------------------------------------------------------
-  /** `includeSpecifications` defaults on because specifications, schedules and drawings can alter
-   *  scope, methodology and mobilisation. Turning it off is an explicit partial run; deferred
-   *  files are named in the run notes rather than silently excluded. */
-  runReview(setId: string, projectName: string, includeSpecifications = true): Promise<JobState> {
+  /** `includeSpecifications` defaults OFF (ruled): on the reference pack the specification tree
+   *  is ~150 appendix reads, mostly data, and the register concerns the conditions of contract.
+   *  Turning it on is the per-tender complete pass; deferred files are named in the run notes
+   *  rather than silently excluded. */
+  runReview(setId: string, projectName: string, includeSpecifications = false): Promise<JobState> {
     const form = new FormData();
     form.append("project_name", projectName);
     form.append("set_id", setId);

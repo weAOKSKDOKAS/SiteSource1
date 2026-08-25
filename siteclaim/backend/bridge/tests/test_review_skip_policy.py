@@ -1,15 +1,17 @@
-"""Specifications are read by default; an explicit partial run defers and names them.
+"""Specifications are DEFERRED by default; reading them is the per-tender complete pass. RULED.
 
-CEDD ND/2025/04 extracts to 206 parts. The old skip-list — ``{pricing, drawings}`` — was sized for
-a set holding one bill plus a few contract documents, and on this pack it left roughly 150
-specification appendices being read for contractual departures: 38 lab-testing under S/PS/PS31, 28
-geotechnical under S/PS/PS7, 25 under S/PS/PS1. Borehole logs and test-result schedules are data.
+CEDD ND/2025/04 extracts to 206 parts. A skip-list of just ``{pricing, drawings}`` — sized for a
+set holding one bill plus a few contract documents — leaves roughly 150 specification appendices
+being read for contractual departures: 38 lab-testing under S/PS/PS31, 28 geotechnical under
+S/PS/PS7, 25 under S/PS/PS1. Borehole logs and test-result schedules are data. An automated pass
+flipped the default to read them anyway; the ruling put the deferral back: a departure register
+concerns the CONDITIONS OF CONTRACT, and an hours-long default run nobody asked for costs more
+reviews than it completes.
 
-The design decision, and it is a decision rather than a threshold: a departure register concerns
-the CONDITIONS OF CONTRACT. But ``specifications`` is too coarse a category to condemn wholesale —
-GP&PP is the Standard Method of Measurement rules (what a rate must include, which is commercial),
-and the Particular Specification body carries obligations that are departures by any practical
-definition. So the category is deferred, not excluded, and the operator decides per tender.
+But ``specifications`` is too coarse a category to condemn wholesale — GP&PP is the Standard
+Method of Measurement rules (what a rate must include, which is commercial), and the Particular
+Specification body carries obligations that are departures by any practical definition. So the
+category is deferred, not excluded, and the operator decides per tender.
 
 **Still a skip-list.** An allow-list would be faster to write and would silently omit any category
 added to ``PART_CATEGORIES`` later; its failure mode is a MISSING FINDING, which is invisible. A
@@ -32,14 +34,12 @@ def _part(n, abbr, category):
 
 
 def _run(parts, notes, **kw):
-    """No readable file on disk — the partition is what is under test, and a missing path is
-    now a fail-closed review error. Catch it here after the partition notes have been emitted; this
-    test concerns which categories were selected, not PDF reading."""
-    try:
-        return s01_ingest.ingest_from_parts(
-            [(p, "") for p in parts], "ND/2025/04", on_note=notes.append, **kw)
-    except s01_ingest.IncompleteReviewRead:
-        return None
+    """No readable file on disk — the partition is what is under test, and a missing path never
+    reaches the model (it is recorded on ``parsed.unread`` for the approval gate; see
+    ``test_an_unread_part_blocks_the_signoff_not_the_run``), so no model call and no PDF are
+    involved."""
+    return s01_ingest.ingest_from_parts(
+        [(p, "") for p in parts], "ND/2025/04", on_note=notes.append, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -53,8 +53,11 @@ def test_the_never_read_list_did_not_widen():
     assert not (s01_ingest.NON_CONTRACTUAL_CATEGORIES & s01_ingest.OPTIONAL_CATEGORIES)
 
 
-def test_the_default_run_reads_specifications():
-    assert s01_ingest.skip_set() == frozenset({"pricing", "drawings"})
+def test_the_default_run_defers_specifications():
+    """Re-anchored BY RULING: an automated pass flipped the default to read specifications and
+    re-anchored this test to match; the ruling reverted the default (an hours-long run nobody
+    asked for) and this test with it. The deferral is the default; reading is the opt-in."""
+    assert s01_ingest.skip_set() == frozenset({"pricing", "drawings", "specifications"})
 
 
 def test_asking_for_specifications_reads_them():
