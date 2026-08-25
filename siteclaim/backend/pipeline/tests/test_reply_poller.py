@@ -132,10 +132,16 @@ def test_polling_is_off_in_demo_and_on_by_default_once_gmail_is_connected(monkey
         monkeypatch.delenv(k, raising=False)
     assert reply_poller.polling_enabled() is False
 
-    # 3. Outside DEMO, unset, credential PRESENT -> ON. The default that makes the machine wait at
-    #    the outbox; the self-ingest guard is what makes it safe, not an opt-in flag.
+    # 3. Outside DEMO, unset, credential AND a usable token PRESENT -> ON. The default that makes
+    #    the machine wait at the outbox; the self-ingest guard is what makes it safe, not an
+    #    opt-in flag. Both halves of "connected" are pinned: a credential with no usable token
+    #    must NOT poll (it would log the same guaranteed failure every tick), and this test used
+    #    to stub only the credential half.
+    from pipeline import gmail_client
+
     for k, v in connected.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(gmail_client, "token_state", lambda: ("valid", ""))
     assert reply_poller.polling_enabled() is True
 
     # 4. The explicit override still wins in both directions.
