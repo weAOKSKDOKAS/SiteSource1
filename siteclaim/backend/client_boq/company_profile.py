@@ -14,11 +14,13 @@ import re
 import socket
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
 from client_boq import store
+from client_boq.models import NullTolerant
 
 SETTING_KEY = "company.profile.v1"
 PREFERENCES = ("self_perform", "sublet", "either", "not_offered")
@@ -100,6 +102,120 @@ class CompanyProfile(BaseModel):
 class WebsiteProfileDraft(CompanyProfile):
     source_url: str = ""
     source_note: str = ""
+
+
+# The website reader's PARSE TARGET, deliberately loose — the strict CompanyProfile above is the
+# STORAGE model, and using it as the model's output type was the bug the Company-capabilities screen
+# showed live: the model returned `plant_equipment` as a list of {name, description} objects and each
+# capability keyed on `name` rather than `trade`, and CompanyProfile's `trade`-required /
+# preference-valid validators RAISED during the parse — binning an entire 79-source draft over a
+# shape the model chose. This is the same defect NullTolerant was written for (traps 12/16), one step
+# further: not a null or a string↔list, but a list of OBJECTS where a list of strings was asked for,
+# and a nested row keyed by the wrong name. The rule is unchanged — a repair may join or wrap, never
+# invent — so the tolerance lives in ONE deterministic conversion (`_capability_from_raw`,
+# `_as_strings`) that DROPS and REPORTS what it cannot map, exactly like `_RawCropRead → validate()`.
+# Every list field is a bare `list` so object elements pass the parse; the strings are extracted, and
+# the trade is mapped to the taxonomy, afterwards.
+class _RawWebsiteDraft(NullTolerant):
+    website_url: str = ""
+    overview: str = ""
+    service_regions: list = Field(default_factory=list)
+    plant_equipment: list = Field(default_factory=list)
+    certifications: list = Field(default_factory=list)
+    exclusions: list = Field(default_factory=list)
+    capabilities: list = Field(default_factory=list)
+    source_note: str = ""
+
+    @field_validator("service_regions", "plant_equipment", "certifications", "exclusions",
+                     "capabilities", mode="before")
+    @classmethod
+    def _listish(cls, value):
+        """Anything the model gives for a list field becomes a list, so the parse never fails on the
+        shape — the element coercion happens deterministically afterwards. None → [], a bare item →
+        [item]. NullTolerant only wraps a bare string into a *typed* list; a bare `list` field it
+        leaves alone, so this carries the same guarantee for the object-bearing lists here."""
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        return [value]
+
+
+# Keys a model reaches for when it answers a "list of strings" field with a list of objects. The
+# order is the sentence order: the thing, then what is said about it. Nothing is invented — every
+# character returned was written by the model — which is the test that lets this coercion in.
+_NAME_KEYS = ("name", "label", "title", "item", "trade", "type", "value", "equipment")
+_DETAIL_KEYS = ("description", "detail", "details", "notes", "note", "summary", "capacity",
+                "specification", "spec")
+
+
+def _flatten_to_text(value: object) -> str:
+    """One list element the model wrote — a string, or an object it chose to wrap it in — as text."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, dict):
+        head = next((str(value[k]).strip() for k in _NAME_KEYS
+                     if str(value.get(k) or "").strip()), "")
+        tail = next((str(value[k]).strip() for k in _DETAIL_KEYS
+                     if str(value.get(k) or "").strip()), "")
+        if head and tail and tail != head:
+            return f"{head} — {tail}"
+        if head or tail:
+            return head or tail
+        # An object with no recognised key: keep every scalar value it holds rather than drop it —
+        # dropping would be the silent bin this whole change exists to prevent.
+        return " ".join(
+            str(v).strip() for v in value.values()
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip())
+    return ""
+
+
+def _as_strings(items: object) -> list[str]:
+    """A model's 'list of short strings' field, whatever shape it actually arrived in, as strings."""
+    if isinstance(items, str):
+        items = [items] if items.strip() else []
+    if not isinstance(items, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in items:
+        text = _flatten_to_text(item)
+        if text:
+            out.append(text)
+    return out
+
+
+def _capability_from_raw(raw: object) -> Optional[CompanyCapability]:
+    """One proposed capability, however the model shaped it, mapped onto the strict row — or None.
+
+    Returns None (the caller reports it) rather than raising when the named service does not map to
+    the SiteSource trade taxonomy: an unmappable row must not take the other rows down with it, and a
+    trade the reader cannot place is added by hand, not invented here. The model routinely keys the
+    row on `name` instead of `trade` — both are accepted, and the more specific wins.
+    """
+    if isinstance(raw, str):
+        raw = {"trade": raw}
+    if not isinstance(raw, dict):
+        return None
+    trade_word = str(raw.get("trade") or raw.get("name") or raw.get("label") or "").strip()
+    mapped = canonical_trade(trade_word)
+    if not mapped:
+        return None
+    preference = str(raw.get("delivery_preference") or "either").strip().lower()
+    if preference not in PREFERENCES:
+        preference = "either"
+    label = str(raw.get("label") or raw.get("name") or "").strip()
+    evidence = _flatten_to_text(raw.get("evidence")) or _flatten_to_text(raw.get("description"))
+    return CompanyCapability(
+        trade=mapped,
+        label=label,
+        delivery_preference=preference,
+        evidence=evidence,
+        equipment=_as_strings(raw.get("equipment")),
+        capacity_notes=str(raw.get("capacity_notes") or raw.get("capacity") or "").strip(),
+        source_quote=str(raw.get("source_quote") or "").strip(),
+    )
 
 
 class _TextExtractor(HTMLParser):
@@ -248,46 +364,111 @@ def draft_from_website(url: str, current: CompanyProfile | None = None) -> Websi
     from client_boq import llm
 
     final_url, page_text = read_public_website(url)
+    base = current or CompanyProfile()
     client = llm.make_client()
+    # The prompt prints the exact shape it is parsed into — a list field is shown as an array of
+    # SHORT STRINGS, a capability as an object with named keys — because a prompt is half the
+    # contract: the live failure that motivated this reader's rewrite came from a model doing
+    # exactly as a looser instruction implied and wrapping each item in an object.
     system = (
         "Read a construction contractor's PUBLIC company website and draft a capability profile. "
         "Use only services, equipment, certifications and regions explicitly supported by the "
         "page. Do not infer that the firm self-performs a trade merely because it has completed a "
-        "project. delivery_preference must be self_perform, sublet, either, or not_offered. "
-        "For every proposed capability, copy a short exact passage from the page into source_quote. "
-        "A capability without an exact quote will be discarded. "
-        "This is a proposal a human will review, never a routing decision. Return JSON matching "
-        "the supplied WebsiteProfileDraft schema. Preserve the supplied commercial percentages."
+        "project. This is a proposal a human will review, never a routing decision.\n\n"
+        "Return JSON of exactly this shape:\n"
+        "{\n"
+        '  "overview": "one or two plain sentences",\n'
+        '  "service_regions": ["short string", "short string"],\n'
+        '  "plant_equipment": ["short string", "short string"],\n'
+        '  "certifications": ["short string"],\n'
+        '  "exclusions": ["short string"],\n'
+        '  "capabilities": [\n'
+        '    {"trade": "the service name", "label": "short label", '
+        '"delivery_preference": "self_perform|sublet|either|not_offered", '
+        '"evidence": "why the page supports this", "equipment": ["short string"], '
+        '"capacity_notes": "short string", "source_quote": "an EXACT passage copied from the page"}\n'
+        "  ]\n"
+        "}\n"
+        "Every list is an array of SHORT STRINGS, not of objects. For every capability, copy a short "
+        "exact passage from the page into source_quote — a capability without an exact quote is "
+        "discarded. Do not set any commercial percentage; those are the estimator's."
     )
     prompt = (
-        f"URL: {final_url}\nCurrent saved profile (preserve commercial settings):\n"
-        f"{json.dumps((current or CompanyProfile()).model_dump(), ensure_ascii=False)}\n\n"
+        f"URL: {final_url}\nCurrent saved profile (for context; commercial settings are kept as "
+        f"they are):\n{json.dumps(base.model_dump(), ensure_ascii=False)}\n\n"
         f"Public page text:\n{page_text}\n\nDraft the profile."
     )
-    draft = client.complete_json(
-        system=system, user=prompt, target_model=WebsiteProfileDraft,
+    raw = client.complete_json(
+        system=system, user=prompt, target_model=_RawWebsiteDraft,
         purpose="company-profile",
     )
     snapshot_hash = hashlib.sha256(page_text.encode("utf-8")).hexdigest()
     fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     comparable_page = re.sub(r"\s+", " ", page_text).casefold()
+
+    # Convert-drop-report: no capability failure bins the draft, and every drop is named so the
+    # screen shows a gap rather than a silent shortfall.
     supported: list[CompanyCapability] = []
-    for capability in draft.capabilities:
+    seen: set[str] = set()
+    dropped_unmapped = 0
+    dropped_unquoted = 0
+    dropped_duplicate = 0
+    for raw_cap in raw.capabilities:
+        capability = _capability_from_raw(raw_cap)
+        if capability is None:
+            dropped_unmapped += 1
+            continue
         quote = re.sub(r"\s+", " ", capability.source_quote or "").strip()
         if not quote or quote.casefold() not in comparable_page:
+            dropped_unquoted += 1
             continue
+        if capability.trade in seen:
+            dropped_duplicate += 1
+            continue
+        seen.add(capability.trade)
         supported.append(capability.model_copy(update={
             "source_url": final_url,
             "source_quote": quote,
             "source_snapshot_hash": snapshot_hash,
             "source_fetched_at": fetched_at,
         }))
-    return draft.model_copy(update={
-        "website_url": final_url,
-        "source_url": final_url,
-        "source_note": (
+
+    problems: list[str] = []
+    if dropped_unmapped:
+        problems.append(
+            f"{dropped_unmapped} proposed capability(ies) named a service that does not map to the "
+            "SiteSource trade taxonomy and were dropped — add them by hand if they apply.")
+    if dropped_unquoted:
+        problems.append(
+            f"{dropped_unquoted} proposed capability(ies) cited no exact passage from the page and "
+            "were dropped.")
+    if dropped_duplicate:
+        problems.append(
+            f"{dropped_duplicate} proposed capability(ies) repeated a trade already listed and were "
+            "dropped — one row per trade.")
+
+    return WebsiteProfileDraft(
+        website_url=final_url,
+        overview=raw.overview,
+        service_regions=_as_strings(raw.service_regions),
+        plant_equipment=_as_strings(raw.plant_equipment),
+        certifications=_as_strings(raw.certifications),
+        exclusions=_as_strings(raw.exclusions),
+        capabilities=supported,
+        # The reader proposes capabilities, never money: the commercial settings are carried over
+        # from the saved profile untouched, so a website read can never move a percentage that will
+        # become a number in a client's bill.
+        sublet_overhead_pct=base.sublet_overhead_pct,
+        sublet_risk_pct=base.sublet_risk_pct,
+        sublet_margin_pct=base.sublet_margin_pct,
+        currency=base.currency,
+        tax_basis=base.tax_basis,
+        sublet_mobilisation_basis=base.sublet_mobilisation_basis,
+        sublet_preliminaries_basis=base.sublet_preliminaries_basis,
+        source_url=final_url,
+        source_note=(
             "Drafted from the public page above. Only capabilities carrying an exact source quote "
             "were retained; review every row before saving."
         ),
-        "capabilities": supported,
-    })
+        problems=problems,
+    )
