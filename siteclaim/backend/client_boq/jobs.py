@@ -10,8 +10,8 @@ Same shape as the original: heavy work is a sync ``def`` submitted to a small po
 returns a job id, and the client polls a status endpoint. The store is in-process and ephemeral (a
 restart drops jobs) — acceptable for a single-operator tool.
 
-SCAFFOLD NOTE: the store and pool are real infra (deterministic, no workflow logic). The functions
-that would submit actual review/estimate work are the stage stubs, still ``NotImplementedError``.
+(The Phase-A scaffold note that used to sit here is long stale: every review/estimate stage this
+pool runs has been implemented since, and no ``NotImplementedError`` stub remains outside tests.)
 """
 
 from __future__ import annotations
