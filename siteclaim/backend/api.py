@@ -1817,6 +1817,22 @@ def post_level_upload(
 
     Sync handler (threadpool): the blocking parse/level below never stalls the loop."""
     if demo_mode():
+        if tender:
+            # DEMO with a tender FILES THE REPLY FOR REAL, through the same one path live uses —
+            # only the parse is baked (the fixture reply), everything after (routing onto the
+            # scope, the replies registry, accumulation, re-levelling) is the real machinery. The
+            # old branch returned the baked comparison and filed NOTHING, so `active_comparison`
+            # had no replies, its fingerprints were empty, and the award radio always failed with
+            # "the current comparison fingerprint is required" — DEMO could not traverse award →
+            # combine → final pricing → approval → submission at all, on the exact mode the
+            # walkthrough promises can traverse the whole workflow. The uploaded file's bytes are
+            # deliberately not read: DEMO opens no parser on operator files, and the fixture
+            # stands in for the parse exactly as it does on the polled path.
+            filed = process_inbound_reply(
+                "", [], [],
+                identity={"tender_id": tender_slug(tender), "firm_id": firm_id, "trade": trade},
+            )
+            return LevelUploadResponse(levelled=filed.comparison, misdirected=filed.misdirected)
         levelled = level_bids([], demo_fixture=REPLIES_FIXTURE)
         export_leveling_xlsx(levelled, load_demo_replies(REPLIES_FIXTURE), path=OUT_PATH)
         return LevelUploadResponse(levelled=levelled)

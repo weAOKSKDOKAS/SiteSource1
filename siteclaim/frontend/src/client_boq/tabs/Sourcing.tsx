@@ -513,7 +513,19 @@ export function SourcingTab({
         setLanded(0);
         return;
       }
-      const res = await api.sourcing.levelAll(replies, scope);
+      // DEMO: the server registry is REAL even here — a return filed through Level upload (which
+      // in DEMO files the fixture reply through the same one path live uses) has fingerprints,
+      // and the award gate requires one. Server truth wins when it holds replies; the in-memory
+      // fixture matrix remains the fallback for a demo that has filed nothing yet.
+      const [res, next] = await Promise.all([
+        api.sourcing.levelAll(replies, scope),
+        api.sourcing.tenderReplies(setId).catch(() => null),
+      ]);
+      if (next && (next.reply_count ?? 0) > 0) {
+        setTenderReplies(next);
+        applyLevelled(next.levelled ?? [], next.comparison_fingerprints ?? {});
+        return;
+      }
       applyLevelled(res.sections.flatMap((s2) => s2.levelled));
     });
 
