@@ -207,3 +207,63 @@ def test_route_and_poller_agree_because_they_share_one_processing_function(tmp_p
 
     assert via_route == via_poller                                # identical stored replies
     assert via_route and via_route[0]["line_items"]               # and a real priced return landed
+
+
+def test_a_page_capped_reply_is_still_counted_matched(tmp_path):
+    """The processor DECORATES its status ("matched (2 page-cap warning(s))") so the processed
+    record says a page was dropped. An equality test on the whole string counted every such reply
+    unmatched — a filed reply reported as needing manual assignment. The verdict is the first word."""
+    ws = Workspace(tmp_path)
+    svc = _service(_message("m1", "t.f1.gi:H"))
+    summary = reply_poller.poll_once(
+        Recorder(status="matched (2 page-cap warning(s))"), workspace=ws, service=svc)
+    assert summary["processed"] == 1 and summary["unmatched"] == 0
+    # The decorated string is exactly what the processed record keeps — that is its purpose.
+    assert reply_poller.load_processed(ws)["m1"]["status"] == "matched (2 page-cap warning(s))"
+
+
+def test_a_mid_sweep_failure_survives_on_the_status_surface(tmp_path):
+    """`last_error` was cleared unconditionally at the end of every sweep, erasing the transport
+    error recorded a few lines up — the surface read clean over a message retrying forever."""
+    class HalfDown(StubService):
+        def get(self, userId, id, **kwargs):  # noqa: A002 — the Gmail API's own parameter name
+            # The metadata pass (list enrichment) succeeds for both; only the FULL get that
+            # fetches "bad"'s attachments blips — the per-message transport-failure path.
+            if id == "bad" and kwargs.get("format") != "metadata":
+                return type("C", (), {"execute": lambda self_: (_ for _ in ()).throw(
+                    RuntimeError("quota blip"))})()
+            return super().get(userId, id, **kwargs)
+
+    good_entry, good_payload = _message("good", "t.f2.gi:H")
+    bad_entry, bad_payload = _message("bad", "t.f1.gi:H")
+    svc = HalfDown(list_result={"messages": [bad_entry, good_entry]},
+                   get_results={"good": good_payload, "bad": bad_payload})
+    ws = Workspace(tmp_path)
+    summary = reply_poller.poll_once(Recorder(), workspace=ws, service=svc)
+    state = reply_poller.poller_state()
+    assert summary["failed"] == 1 and summary["processed"] == 1
+    assert state["last_failed"] == 1, "the count of per-message failures is on the surface"
+    assert "quota blip" in state["last_error"], "the mid-sweep error survived the sweep's end"
+
+
+def test_dispatch_rows_count_outstanding_from_the_drafts_state_and_promote_on_sighting(tmp_path):
+    """Nothing in the app can watch the operator press Send inside Gmail, so `drafted_gmail` is
+    the shipping path's terminal in-app state — it must start the awaiting bookkeeping, or the
+    outstanding count, the awaiting notes, and fallback matching are dead on the only live path.
+    The poller's sighting of the sent message (the outbound header) promotes the row to `sent`."""
+    ws = Workspace(tmp_path)
+    reply_loop.record_dispatch(ws, "t.f1.gi:H", "tender-1", "f1", "gi:H", state="drafted_gmail")
+    reply_loop.record_dispatch(ws, "t.f2.gi:H", "tender-1", "f2", "gi:H", state="legacy-unknown")
+    outstanding = reply_loop.outstanding_dispatches(ws)
+    assert [row["ref"] for row in outstanding] == ["t.f1.gi:H"], \
+        "a Gmail draft is outstanding; a legacy row with an unknown state still is not"
+
+    # The sent RFQ comes back carrying the outbound header: proof of the send, not a reply.
+    entry, payload = _message("own1", "t.f1.gi:H")
+    payload["payload"]["headers"].append({"name": "X-SiteSource-Outbound", "value": "1"})
+    entry["outbound"] = True
+    svc = _service((entry, payload))
+    summary = reply_poller.poll_once(Recorder(), workspace=ws, service=svc)
+    assert summary["own"] == 1
+    rows = {row["ref"]: row for row in reply_loop.dispatch_records(ws)}
+    assert rows["t.f1.gi:H"]["state"] == "sent", "the sighting promoted the row to its precise state"

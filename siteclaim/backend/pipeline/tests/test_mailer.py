@@ -114,3 +114,46 @@ def test_build_message_carries_body_and_only_existing_files(tmp_path, conn):
     assert filenames == ["real.pdf"]  # missing and path-less attachments are skipped
     body = message.get_body(preferencelist=("plain",))
     assert "Please price" in body.get_content()
+
+def test_a_transport_failure_fails_that_bundle_and_the_run_continues(tmp_path, conn, monkeypatch):
+    """An SMTP refusal used to abort the loop: the endpoint 500'd, `_record` never ran, and every
+    firm already emailed lost its outbox record — so a retry re-sent them. SEND_FAILED exists for
+    exactly this; the failing bundle wears it, with the reason, and the others still go."""
+    monkeypatch.setenv("DEMO_MODE", "false")
+    out = tmp_path / "outbox.json"
+    calls: list = []
+
+    def flaky(cfg, msg):
+        calls.append(msg)
+        if len(calls) == 2:
+            raise OSError("connection refused by smtp.example.com")
+
+    sent = send_bundles(
+        DispatchSet(bundles=[_bundle(), _bundle(firm_id="F-EL-01"), _bundle(firm_id="F-EL-03")]),
+        conn=conn, config=_CONFIG, transport=flaky, outbox_path=out,
+    )
+    statuses = [b.status for b in sent.bundles]
+    assert statuses.count(DispatchStatus.SENT) == 2
+    assert statuses.count(DispatchStatus.SEND_FAILED) == 1
+    records = read_outbox(out)
+    assert len(records) == 3, "every outcome reached the audit trail, including the sent-before-failure"
+    failed = [r for r in records if r["status"] == "send_failed"]
+    assert len(failed) == 1 and "connection refused" in failed[0]["reason"]
+
+
+def test_a_section_subpackage_resolves_the_address_book_on_the_base_trade(tmp_path, conn, monkeypatch):
+    """The drafts gate resolves "ground_investigation:H" contacts on the BASE trade; the SMTP path
+    used the raw key, missed the operator's override, and silently sent to the register address —
+    a different To: than the drafts screen had shown."""
+    monkeypatch.setenv("DEMO_MODE", "false")
+    base_contact = store.contact_for(conn, "F-EL-02", "electrical")
+    assert base_contact is not None, "the seed must carry the base-trade contact this test rides on"
+    captured: list = []
+    out = tmp_path / "outbox.json"
+
+    sent = send_bundles(
+        DispatchSet(bundles=[_bundle(trade="electrical:H")]),
+        conn=conn, config=_CONFIG, transport=lambda cfg, msg: captured.append(msg), outbox_path=out,
+    )
+    assert sent.bundles[0].status is DispatchStatus.SENT
+    assert captured[0]["To"] == base_contact.email, "the section key resolved through base_trade"

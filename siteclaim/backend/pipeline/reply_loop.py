@@ -103,8 +103,10 @@ def record_dispatch(
 ) -> None:
     """Record correlation identity and its transport state.
 
-    A Gmail draft is resolvable if it is later sent, but it is not yet an outstanding enquiry.
-    Keeping those two facts on one row prevents ``drafts.create`` from starting response aging.
+    ``drafted_gmail`` rows DO count as outstanding (see :func:`outstanding_dispatches` for why:
+    the operator sends by hand in Gmail and nothing in the app can watch the press, so drafts are
+    the shipping path's terminal in-app state) and are promoted to ``sent`` when the poller sights
+    the sent message. Legacy rows with no state still start no awaiting clock.
     """
     with _JSON_LOCK:
         registry = _read_json(_registry_path(ws), {})
@@ -133,8 +135,36 @@ def dispatch_records(ws: Workspace) -> list[dict]:
 
 
 def outstanding_dispatches(ws: Workspace) -> list[dict]:
-    """Enquiries known sent — draft/legacy rows do not start an awaiting clock."""
-    return [row for row in dispatch_records(ws) if row.get("state") == "sent"]
+    """Enquiries out of the app's hands — ``sent``, and ``drafted_gmail``.
+
+    ``drafted_gmail`` counts because it is the SHIPPING outbound path's terminal in-app state:
+    both frontends dispatch with ``dry_run`` (no SMTP), the operator presses Send inside Gmail,
+    and nothing in the app can observe that press directly — so a "known sent only" filter left
+    this list permanently empty on the only path anyone uses. Four consumers went dead with it:
+    the replies screen's outstanding count, the comparison's awaiting-note, the workbook's
+    dispatched-but-unreturned sheets, and ``fallback_match``'s candidate pool (an untagged reply
+    could never match). A draft the operator deletes unsent overstates this list until it is
+    re-prepared — visible and correctable, where the old behaviour hid a real enquiry forever.
+    When the poller SIGHTS the sent message (the ``X-SiteSource-Outbound`` header coming back),
+    :func:`promote_dispatch_sent` upgrades the row to ``sent`` — the precise state, where
+    observable. Legacy rows with no state still start no clock.
+    """
+    return [row for row in dispatch_records(ws)
+            if row.get("state") in ("sent", "drafted_gmail")]
+
+
+def promote_dispatch_sent(ws: Workspace, ref: str) -> None:
+    """Mark one correlation row ``sent`` — called on PROOF, the poller sighting the outbound
+    message itself (its ``X-SiteSource-Outbound`` header survives Gmail's send where the draft's
+    message id does not). Unknown ref or already-``sent`` row: a no-op, never an error."""
+    if not ref:
+        return
+    with _JSON_LOCK:
+        registry = _read_json(_registry_path(ws), {})
+        row = registry.get(ref)
+        if row and row.get("state") != "sent":
+            row["state"] = "sent"
+            _write_json(_registry_path(ws), registry)
 
 
 # ---------------------------------------------------------------------------

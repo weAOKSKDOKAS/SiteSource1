@@ -55,8 +55,9 @@ _STATE_LOCK = threading.Lock()
 _PROCESSED_LOCK = threading.RLock()
 STATE: dict = {
     "last_poll_at": None,   # ISO-8601 of the last completed poll (successful or not)
-    "last_error": "",       # "" when the last poll succeeded
+    "last_error": "",       # "" when the last poll had no per-message failures
     "last_found": 0,        # messages matching the query on the last poll
+    "last_failed": 0,       # per-message failures on the last poll (transport or processing)
     "processed_total": 0,   # replies fed to processing since startup
     "unmatched_total": 0,   # replies whose ref did not resolve (surfaced, never dropped)
 }
@@ -227,6 +228,10 @@ def poll_once(process: ProcessReply, *, workspace: Optional[Workspace] = None, s
         # would put the same fact in two places where they could disagree.
         if m.get("outbound") or mid in own_ids:
             summary["own"] += 1
+            # The sighting is PROOF the draft was sent — the header travelled through Gmail's
+            # send where the draft's message id does not survive it — so the dispatch row for
+            # this ref gets its precise state here. No-op when the ref is unknown.
+            reply_loop.promote_dispatch_sent(ws, ref_from_subject(m.get("subject", "")))
             continue
         ref = ref_from_subject(m.get("subject", ""))
         try:
@@ -256,14 +261,25 @@ def poll_once(process: ProcessReply, *, workspace: Optional[Workspace] = None, s
             gmail_client._log("reply_error", message_id=mid, ref=ref, error=str(exc)[:200])
             continue
         mark_processed(ws, mid, ref=ref, status=status)
-        if status == "matched":
+        # The processor DECORATES its status with a page-cap note ("matched (2 page-cap
+        # warning(s))") so the one string the processed record keeps says a page was dropped. The
+        # verdict is therefore the FIRST WORD, not the whole string — an equality test here counted
+        # every capped-but-filed reply as unmatched, which told the operator to hand-assign a reply
+        # that was already in the comparison.
+        if status.split(" ", 1)[0] == "matched":
             summary["processed"] += 1
             _bump_state("processed_total")
         else:
             summary["unmatched"] += 1  # surfaced (state + processed record), never dropped
             _bump_state("unmatched_total")
         gmail_client._log("reply_processed", message_id=mid, ref=ref, status=status)
-    _update_state(last_poll_at=_now_iso(), last_error="", last_found=summary["found"])
+    # `last_error` reports the LAST POLL, so it clears only when this sweep had no failures — a
+    # mid-sweep GmailUnavailable wrote it a few lines up, and an unconditional clear here erased
+    # that in the same breath, leaving the status surface reading clean over a message that will
+    # silently retry forever. `last_failed` keeps the count visible beside it.
+    _update_state(last_poll_at=_now_iso(), last_found=summary["found"],
+                  last_failed=summary["failed"],
+                  **({"last_error": ""} if summary["failed"] == 0 else {}))
     return summary
 
 

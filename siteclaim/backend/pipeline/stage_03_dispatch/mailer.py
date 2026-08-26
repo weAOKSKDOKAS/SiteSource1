@@ -30,6 +30,7 @@ import sqlite3
 from db import store
 from db.outbox import OUTBOX_PATH, send_mock
 from pipeline.llm_client import demo_mode
+from rules_engine.taxonomy import base_trade
 from schemas.models import (
     BundleAttachment,
     Contact,
@@ -198,7 +199,13 @@ def send_bundles(
             # registered enquiry_email, else nothing — a truly-unknown recipient fails (never a
             # silent empty To). Prefer the full Contact for its name; fall back to the register
             # address alone.
-            contact = store.contact_for(conn, bundle.firm_id, bundle.trade)
+            #
+            # Keyed on the BASE trade, exactly as the drafts gate resolves it: a section
+            # sub-package arrives as "ground_investigation:H" while the address book is keyed on
+            # "ground_investigation", so the raw key missed the operator's override here and the
+            # register fallback silently won — the SMTP send then went to a different address
+            # than the drafts screen had shown as "To:".
+            contact = store.contact_for(conn, bundle.firm_id, base_trade(bundle.trade))
             resolved = (contact.email if contact and (contact.email or "").strip()
                         else store.firm_enquiry_email(conn, bundle.firm_id))
             to = redirect or resolved
@@ -218,7 +225,22 @@ def send_bundles(
             )
             message = build_message(bundle, recipient, config)
             attached = [a.filename for a in bundle.attachments if a.source_path and Path(a.source_path).is_file()]
-            transport(config, message)
+            # Guarded PER BUNDLE. An unguarded transport aborted the whole loop on the first SMTP
+            # refusal: the endpoint 500'd, `_record` never ran, and every firm already emailed in
+            # this run lost its outbox record — so a retry re-sent them. A transport failure is
+            # what SEND_FAILED exists for: this bundle fails loudly with the reason, the rest of
+            # the run continues, and the audit trail keeps what actually went out.
+            try:
+                transport(config, message)
+            except Exception as exc:  # noqa: BLE001 — any transport refusal is this bundle's, not the run's
+                sent_bundles.append(bundle.model_copy(update={"status": DispatchStatus.SEND_FAILED}))
+                records.append({
+                    "firm_id": bundle.firm_id, "firm_name": bundle.firm_name, "trade": bundle.trade,
+                    "to": to, "email_subject": bundle.email_subject,
+                    "status": DispatchStatus.SEND_FAILED.value,
+                    "reason": f"transport failed: {type(exc).__name__}: {exc}",
+                })
+                continue
             sent_bundles.append(bundle.model_copy(update={"status": DispatchStatus.SENT}))
             record = {
                 "firm_id": bundle.firm_id, "firm_name": bundle.firm_name, "trade": bundle.trade,
