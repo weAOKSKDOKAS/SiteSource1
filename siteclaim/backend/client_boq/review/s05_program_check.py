@@ -30,6 +30,7 @@ from client_boq.models import (
 )
 from pipeline.llm_client import LLMClient, demo_mode
 from client_boq.llm import make_client
+from client_boq.review import chunking
 
 DEMO_FIXTURE = "cases/client_boq/review_program_check.json"
 
@@ -51,22 +52,30 @@ def _has_program(parsed: ParsedDocumentSet) -> bool:
     return any(m in hay for m in _PROGRAM_MARKERS)
 
 
-def _propose(parsed: ParsedDocumentSet, summary: ContextSummary) -> ProgramFindingSet:
+def _propose(parsed: ParsedDocumentSet, summary: ContextSummary,
+             on_gap=None) -> ProgramFindingSet:
+    """Chunked over the clause list (see review/chunking.py); findings concatenate, and the
+    deterministic LD recompute downstream runs once over the merged set."""
     client = make_client()  # app-wide model setting applied here (client_boq/llm.py)
     if demo_mode():
         return client.complete_json(
             system=_SYSTEM, user="propose program risks", target_model=ProgramFindingSet,
             demo_fixture=DEMO_FIXTURE, purpose="client_boq-review-program",
         )
-    clause_lines = [f"{c.clause_id} [{c.source_doc}] {c.heading}: {c.text}" for c in parsed.clauses]
-    user = (
-        "Summary:\n" + summary.summary + "\n\nCLAUSES:\n" + "\n".join(clause_lines)
-        + "\n\nReturn {\"findings\": [{kind, description, contract_ref, cited_text, ld_rate_per_day, "
-          "program_days, ld_cap_value, scope_mobilisations, program_mobilisations}]}."
-    )
-    return client.complete_json(
-        system=_SYSTEM, user=user, target_model=ProgramFindingSet, purpose="client_boq-review-program",
-    )
+
+    def one(chunk, _i, _n):
+        clause_lines = [f"{c.clause_id} [{c.source_doc}] {c.heading}: {c.text}" for c in chunk]
+        user = (
+            "Summary:\n" + summary.summary + "\n\nCLAUSES:\n" + "\n".join(clause_lines)
+            + "\n\nReturn {\"findings\": [{kind, description, contract_ref, cited_text, ld_rate_per_day, "
+              "program_days, ld_cap_value, scope_mobilisations, program_mobilisations}]}."
+        )
+        return client.complete_json(
+            system=_SYSTEM, user=user, target_model=ProgramFindingSet, purpose="client_boq-review-program",
+        )
+
+    partials = chunking.call_per_chunk(parsed, one, on_gap=on_gap, stage="s05 program check")
+    return ProgramFindingSet(findings=[f for p in partials for f in p.findings])
 
 
 def _line_from_finding(f: ProgramFinding) -> DepartureItem:
@@ -98,7 +107,8 @@ def _line_from_finding(f: ProgramFinding) -> DepartureItem:
     return item
 
 
-def check_program(parsed: ParsedDocumentSet, summary: ContextSummary) -> list[DepartureItem]:
+def check_program(parsed: ParsedDocumentSet, summary: ContextSummary,
+                  on_gap=None) -> list[DepartureItem]:
     """Produce program register lines: the program-not-provided guard, plus AI proposals with the
     deterministic recompute applied. Item numbers are assigned later by s07."""
     lines: list[DepartureItem] = []
@@ -109,5 +119,5 @@ def check_program(parsed: ParsedDocumentSet, summary: ContextSummary) -> list[De
             rationale="No programme provided in the document set; delay/LD exposure cannot be bounded, "
                       "which materially affects the risk position.",
         ))
-    lines.extend(_line_from_finding(f) for f in _propose(parsed, summary).findings)
+    lines.extend(_line_from_finding(f) for f in _propose(parsed, summary, on_gap=on_gap).findings)
     return lines

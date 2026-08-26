@@ -138,11 +138,13 @@ def upsert(conn: sqlite3.Connection, *, id: str, actor: str = "", **fields) -> d
         "is_placeholder": 0, "enabled": 1, "sort_order": 0,
     }
     merged.update(fields)
-    merged["is_placeholder"] = int(bool(merged["is_placeholder"]))
     merged["enabled"] = int(bool(merged["enabled"]))
-    # A row that now has an acceptable position stops being a placeholder — the definition of one.
-    if merged["acceptable_position"].strip():
-        merged["is_placeholder"] = 0
+    # DERIVED both ways — a placeholder is exactly a row with no acceptable position (the
+    # loader's own definition). The old rule could only turn the flag OFF, so a criterion added
+    # through the screen with a bare clause area landed as a full row: shown to the model as
+    # "acceptable = ; red flag = " and doomed to a permanent unresolved register line with an
+    # empty rationale. Now the flag follows the text, in both directions.
+    merged["is_placeholder"] = 0 if (merged["acceptable_position"] or "").strip() else 1
     merged["updated_by"] = actor
     merged["updated_at"] = _now()
     conn.execute(

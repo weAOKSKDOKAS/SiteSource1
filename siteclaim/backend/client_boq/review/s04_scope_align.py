@@ -32,6 +32,7 @@ from client_boq.models import (
 )
 from pipeline.llm_client import LLMClient, demo_mode
 from client_boq.llm import make_client
+from client_boq.review import chunking
 
 DEMO_FIXTURE = "cases/client_boq/review_scope_align.json"
 
@@ -51,21 +52,29 @@ _EXPECTED_INPUTS = [
 _PRECEDENCE_MARKERS = ("order of precedence", "priority of documents", "document priority", "precedence")
 
 
-def _propose(parsed: ParsedDocumentSet, summary: ContextSummary) -> ScopeAlignmentSet:
+def _propose(parsed: ParsedDocumentSet, summary: ContextSummary,
+             on_gap=None) -> ScopeAlignmentSet:
+    """Chunked over the clause list (see review/chunking.py); findings concatenate, and the
+    deterministic precedence pass downstream runs once over the merged set."""
     client = make_client()  # app-wide model setting applied here (client_boq/llm.py)
     if demo_mode():
         return client.complete_json(
             system=_SYSTEM, user="propose scope findings", target_model=ScopeAlignmentSet,
             demo_fixture=DEMO_FIXTURE, purpose="client_boq-review-scope",
         )
-    clause_lines = [f"{c.clause_id} [{c.source_doc}] {c.heading}: {c.text}" for c in parsed.clauses]
-    user = (
-        "Summary:\n" + summary.summary + "\n\nCLAUSES:\n" + "\n".join(clause_lines)
-        + "\n\nReturn {\"findings\": [{kind, description, contract_ref, cited_text, priced}]}."
-    )
-    return client.complete_json(
-        system=_SYSTEM, user=user, target_model=ScopeAlignmentSet, purpose="client_boq-review-scope",
-    )
+
+    def one(chunk, _i, _n):
+        clause_lines = [f"{c.clause_id} [{c.source_doc}] {c.heading}: {c.text}" for c in chunk]
+        user = (
+            "Summary:\n" + summary.summary + "\n\nCLAUSES:\n" + "\n".join(clause_lines)
+            + "\n\nReturn {\"findings\": [{kind, description, contract_ref, cited_text, priced}]}."
+        )
+        return client.complete_json(
+            system=_SYSTEM, user=user, target_model=ScopeAlignmentSet, purpose="client_boq-review-scope",
+        )
+
+    partials = chunking.call_per_chunk(parsed, one, on_gap=on_gap, stage="s04 scope alignment")
+    return ScopeAlignmentSet(findings=[f for p in partials for f in p.findings])
 
 
 def _precedence_line(parsed: ParsedDocumentSet) -> DepartureItem:
@@ -106,11 +115,12 @@ def _input_gap_lines(parsed: ParsedDocumentSet) -> list[DepartureItem]:
     return lines
 
 
-def check_scope_alignment(parsed: ParsedDocumentSet, summary: ContextSummary) -> list[DepartureItem]:
+def check_scope_alignment(parsed: ParsedDocumentSet, summary: ContextSummary,
+                          on_gap=None) -> list[DepartureItem]:
     """Produce scope-alignment register lines: AI-proposed findings (candidate), the deterministic
     precedence result, and input-gap lines. Item numbers are assigned later by s07."""
     lines: list[DepartureItem] = []
-    for f in _propose(parsed, summary).findings:
+    for f in _propose(parsed, summary, on_gap=on_gap).findings:
         lines.append(DepartureItem(
             clause=f.contract_ref, cited_text=f.cited_text, clause_area=f.kind or "scope",
             source=SOURCE_SCOPE_ALIGNMENT, kind=f.kind or "scope", status=STATUS_CANDIDATE,

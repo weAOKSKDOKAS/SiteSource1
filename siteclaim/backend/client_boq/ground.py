@@ -358,14 +358,18 @@ def _criteria(conn, ground: "boq_ask.Ground") -> None:
     ).fetchone()
     rows = []
     if exists:
+        # Enabled-only IN THE SQL, before the window is cut — slicing first let disabled rows eat
+        # slots, so a library past 80 rows could show the brain only a generic omitted count while
+        # the criteria that were actually enabled fell off the end. Same filter
+        # store.review_basis_hash applies for the same reason.
         rows = conn.execute(
             "SELECT id, clause_area, acceptable_position, red_flag, enabled, updated_by, "
-            "updated_at FROM client_boq_criteria ORDER BY sort_order, id"
+            "updated_at FROM client_boq_criteria WHERE enabled = 1 ORDER BY sort_order, id"
         ).fetchall()
-    if rows:
+    if exists:
+        # The DB is the library once it exists — even when every row is disabled. Falling to the
+        # file here would resurrect retired criteria into the brain's ground.
         for row in rows[:80]:
-            if not row["enabled"]:
-                continue
             ground.sources[f"criterion:{row['id']}"] = (
                 f"{row['clause_area']}: acceptable position — {row['acceptable_position']}. "
                 f"Red flag — {row['red_flag']}."
@@ -373,7 +377,11 @@ def _criteria(conn, ground: "boq_ask.Ground") -> None:
                    if row["updated_at"] else ""))
         if len(rows) > 80:
             ground.sources["omitted:criteria"] = (
-                f"{len(rows) - 80} additional criteria row(s) were omitted from this ground window.")
+                f"{len(rows) - 80} additional enabled criteria row(s) were omitted from this "
+                "ground window.")
+        if not rows:
+            ground.sources["criteria:none-enabled"] = (
+                "the criteria library holds no enabled criterion — every row is disabled")
         return
     # Pure file fallback — unlike criteria_store.load this does not seed/write on a read.
     library = criteria_loader.load_criteria()

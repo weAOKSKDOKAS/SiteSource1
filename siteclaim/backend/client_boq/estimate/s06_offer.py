@@ -146,21 +146,41 @@ def _render(letter: LetterOfOffer) -> str:
 
 def build_letter(
     scope: EstimateScope, estimate: Estimate, register: DepartureRegister, meta: LetterMeta,
+    scope_items: list | None = None,
 ) -> LetterOfOffer:
     """Assemble the offer letter: AI prose from the approved scope + code-injected price, fields,
     pricing schedule, and verbatim confirmed-departure conditions. Returns the letter with rendered
-    markdown."""
+    markdown.
+
+    ``scope_items`` is the FROZEN SCOPE OF RECORD (the freeze gate's product, documented on
+    ``ScopeItem`` as "written into the offer letter word for word"). It used to reach nothing:
+    every mapped, edited, accepted line was discarded and the letter seeded only from the raw AI
+    draft. Priced items now land verbatim — a ``qualifications`` line is a condition of offer
+    (appendix, source ``record``), a ``fallbacks`` or ``logistics`` line states what the price
+    stands on (inclusions) — AHEAD of the AI draft's bullets, which remain as the drafted filler
+    they are.
+    """
     draft = _draft(scope)
     price = estimate.totals.price
+    frozen_inclusions: list[str] = []
+    frozen_conditions: list[LetterAppendixItem] = []
+    for item in (scope_items or []):
+        if not item.is_priced() or not item.text.strip():
+            continue
+        line = f"{item.title}: {item.text}".strip(": ") if item.title else item.text
+        if item.section == "qualifications":
+            frozen_conditions.append(LetterAppendixItem(text=line, source="record"))
+        else:
+            frozen_inclusions.append(line)
     letter = LetterOfOffer(
         set_id=estimate.set_id,
         meta=meta,
         intro=draft.intro,
         price=price,
         price_str=_price_str(price),
-        inclusions=list(draft.inclusions),
+        inclusions=[*frozen_inclusions, *draft.inclusions],
         exclusions=list(draft.exclusions),
         pricing_schedule=_pricing_schedule(estimate),
-        appendix=_appendix(register, draft),
+        appendix=[*frozen_conditions, *_appendix(register, draft)],
     )
     return letter.model_copy(update={"markdown": _render(letter)})

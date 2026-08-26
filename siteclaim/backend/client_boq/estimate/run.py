@@ -124,8 +124,13 @@ def run_estimate(
         step("drafting letter")
         register = store.load_register(conn, set_id)
         scope = store.load_scope(conn, set_id)
+        # The freeze gate's product rides into the letter — the mapped, edited, accepted lines,
+        # word for word, ahead of the AI draft's bullets.
+        scope_items = store.load_scope_items(conn, set_id)
         if register is not None and scope is not None:
-            letter = s06_offer.build_letter(scope, estimate, register, _resolve_meta(letter_meta, set_id, register))
+            letter = s06_offer.build_letter(scope, estimate, register,
+                                            _resolve_meta(letter_meta, set_id, register),
+                                            scope_items=scope_items)
             store.save_letter(conn, letter)
             store.save_letter_artifact(ws, set_id, letter)
     finally:

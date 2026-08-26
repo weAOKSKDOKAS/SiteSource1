@@ -36,6 +36,7 @@ def collect(set_id: str) -> dict:
         record = store.load_set(conn, set_id)
         register = store.load_register(conn, set_id)
         scope = store.load_scope(conn, set_id)
+        scope_items = store.load_scope_items(conn, set_id)
         estimate = store.load_estimate(conn, set_id)
         rfis = store.load_rfis(conn, set_id)
         flags = strategy_flags(conn, set_id)
@@ -70,15 +71,30 @@ def collect(set_id: str) -> dict:
             ),
         })
 
+    # THE SCOPE OF RECORD FIRST — the frozen, human-owned lines (`ScopeItem`, documented as
+    # "written into the offer letter word for word") are the signed scope; the AI draft's notes
+    # are the fallback for a tender frozen before the freeze gate existed. The old read here
+    # reached for `scope.draft.inclusions`/`.exclusions` — fields ScopeReviewResult has NEVER had
+    # (its notes carry a `kind`) — so getattr's default made both sections empty on every tender,
+    # while the docstring promised "the approved scope of record".
     inclusions, exclusions = [], []
-    if scope is not None and scope.draft is not None:
+    priced_items = [it for it in scope_items if it.is_priced()]
+    if priced_items:
+        for it in priced_items:
+            entry = {"source": SOURCE_SCOPE,
+                     "statement": (f"{it.title}: {it.text}" if it.title else it.text)}
+            if it.section == models.SCOPE_QUALIFICATIONS:
+                exclusions.append(entry)     # a term we are not accepting as drafted bounds the price
+            else:
+                inclusions.append(entry)     # fallbacks and logistics state what the price includes
+    elif scope is not None and scope.draft is not None:
         inclusions = [
-            {"source": SOURCE_SCOPE, "statement": text}
-            for text in getattr(scope.draft, "inclusions", []) or []
+            {"source": SOURCE_SCOPE, "statement": n.text}
+            for n in scope.draft.notes if n.kind == "inclusion" and n.text.strip()
         ]
         exclusions = [
-            {"source": SOURCE_SCOPE, "statement": text}
-            for text in getattr(scope.draft, "exclusions", []) or []
+            {"source": SOURCE_SCOPE, "statement": n.text}
+            for n in scope.draft.notes if n.kind == "exclusion" and n.text.strip()
         ]
 
     return {

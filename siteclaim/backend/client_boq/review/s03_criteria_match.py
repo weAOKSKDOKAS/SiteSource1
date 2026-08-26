@@ -36,6 +36,7 @@ from client_boq.models import (
 )
 from pipeline.llm_client import LLMClient, demo_mode
 from client_boq.llm import make_client
+from client_boq.review import chunking
 
 DEMO_FIXTURE = "cases/client_boq/review_criteria_match.json"
 
@@ -48,13 +49,13 @@ _SYSTEM = (
 )
 
 
-def _build_prompt(parsed: ParsedDocumentSet, library: CriteriaLibrary) -> str:
+def _build_prompt(clauses, library: CriteriaLibrary) -> str:
     crit_lines = [
         f"{c.id} [{c.category}] {c.clause_area}: acceptable = {c.acceptable_position}; red flag = {c.red_flag}"
         for c in library.criteria
     ]
     thr_lines = [f"{t.id}: extract '{t.extract_field}' — rule: {t.rule}" for t in library.threshold_rules]
-    clause_lines = [f"{c.clause_id} [{c.source_doc}] {c.heading}: {c.text}" for c in parsed.clauses]
+    clause_lines = [f"{c.clause_id} [{c.source_doc}] {c.heading}: {c.text}" for c in clauses]
     return (
         "CRITERIA LIBRARY (acceptable positions):\n" + "\n".join(crit_lines)
         + "\n\nNUMERIC THRESHOLD FIELDS TO EXTRACT (verbatim value string, e.g. 'Retention 10%, "
@@ -66,18 +67,32 @@ def _build_prompt(parsed: ParsedDocumentSet, library: CriteriaLibrary) -> str:
     )
 
 
-def _propose(parsed: ParsedDocumentSet, summary: ContextSummary, library: CriteriaLibrary) -> DepartureProposalSet:
-    """The AI proposal pass (offline in DEMO). Proposals only — no status."""
+def _propose(parsed: ParsedDocumentSet, summary: ContextSummary, library: CriteriaLibrary,
+             on_gap=None) -> DepartureProposalSet:
+    """The AI proposal pass (offline in DEMO). Proposals only — no status.
+
+    CHUNKED over the clause list: the criteria library rides in every call (it is the fixed half
+    of the comparison), the clauses are split into contiguous runs, and the per-chunk proposal
+    lists concatenate — the deterministic rule pass in :func:`match_criteria` then runs ONCE over
+    the merged set, so `unresolved` is computed against the whole review, never per chunk. A
+    single-document set stays one call. A failed chunk is a named gap via ``on_gap``.
+    """
     client = make_client()  # app-wide model setting applied here (client_boq/llm.py)
     if demo_mode():
         return client.complete_json(
             system=_SYSTEM, user="propose departures", target_model=DepartureProposalSet,
             demo_fixture=DEMO_FIXTURE, purpose="client_boq-review-match",
         )
-    return client.complete_json(
-        system=_SYSTEM, user=_build_prompt(parsed, library), target_model=DepartureProposalSet,
-        purpose="client_boq-review-match",
-    )
+
+    def one(chunk, _i, _n):
+        return client.complete_json(
+            system=_SYSTEM, user=_build_prompt(chunk, library), target_model=DepartureProposalSet,
+            purpose="client_boq-review-match",
+        )
+
+    partials = chunking.call_per_chunk(parsed, one, on_gap=on_gap, stage="s03 criteria match")
+    return DepartureProposalSet(
+        departures=[d for p in partials for d in p.departures])
 
 
 def _item_from_proposal(
@@ -106,10 +121,11 @@ def _item_from_proposal(
 
 def match_criteria(
     parsed: ParsedDocumentSet, summary: ContextSummary, library: CriteriaLibrary,
+    on_gap=None,
 ) -> DepartureSet:
     """Propose matches, apply the deterministic threshold rules, and surface everything (rule_flagged,
     candidate, uncovered, unresolved, aligned) — no silent drops, no AI-written verdict."""
-    proposals = _propose(parsed, summary, library)
+    proposals = _propose(parsed, summary, library, on_gap=on_gap)
 
     flagged: list[DepartureItem] = []
     candidates: list[DepartureItem] = []
@@ -128,6 +144,20 @@ def match_criteria(
         resolved.add(p.criterion_id)
         item = _item_from_proposal(p, library, parsed)
         crit = library.by_id(p.criterion_id)
+        if crit is None:
+            # The model named a criterion the library does not carry — disabled since the prompt
+            # was built, or hallucinated. It used to fall through to the threshold branch (the
+            # hard-coded predicate table has no notion of `enabled`) and produce a rule_flagged
+            # departure with an empty category, or a bogus "compliant" aligned row — and the
+            # mismatch was never counted. An unknown criterion is UNCOVERED evidence: the clause
+            # stays visible, the phantom authority does not.
+            item.status = STATUS_UNCOVERED
+            item.rationale = (
+                f"the reader cited criterion {p.criterion_id!r}, which is not in the enabled "
+                f"criteria library — kept as an uncovered clause rather than judged against a "
+                f"criterion nobody holds. " + (item.rationale or "")).strip()
+            uncovered.append(item)
+            continue
         if rules.is_threshold_criterion(p.criterion_id):
             # Deterministic numeric decision — the rule flags, never the AI.
             if rules.evaluate_threshold(p.criterion_id, p.extracted_value):

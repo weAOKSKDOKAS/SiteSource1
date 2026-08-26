@@ -56,14 +56,20 @@ def _ingested_parts(set_id: str):
     verification across the whole suite the first time it was tried.
     """
     if not set_id:
-        return []
+        return [], []
     conn = store.get_conn()
     try:
         if not store.manifest_is_approved(conn, set_id):
-            return []
-        return [(spec, path) for spec, path, _ctx in store.load_parts(conn, set_id) if path]
+            return [], []
+        rows = store.load_parts(conn, set_id)
     finally:
         conn.close()
+    # The parts WITHOUT a cut PDF are returned separately, BY NAME — filtering them out here
+    # dropped them before `ingest_from_parts` could record them in `unread`, so a part whose file
+    # left the disk simply vanished from the review's accounting and the approve guard never knew.
+    readable = [(spec, path) for spec, path, _ctx in rows if path]
+    missing = [f"{spec.part_id} {spec.title}".strip() for spec, path, _ctx in rows if not path]
+    return readable, missing
 
 
 def _part_contexts(set_id: str) -> dict:
@@ -121,7 +127,19 @@ def run_review(
 
     # s01 — parse the document set, then stamp the stable identity onto it.
     step("ingesting")
-    parts = _ingested_parts(set_id)
+    parts, parts_missing_pdfs = _ingested_parts(set_id)
+    # A set with NOTHING readable must refuse, not review nothing. Approve the manifest, skip the
+    # split, run the review: the old fallback fired a model call over an empty document list,
+    # `unread` stayed empty, the register assembled from zero clauses, and the approve guard —
+    # which only counts unread — happily closed a register over a tender nobody read. (DEMO keeps
+    # the fixture path: its register is baked, so the failure this refuses cannot occur there.)
+    if set_id and not parts and not uploads and not demo_mode():
+        raise ValueError(
+            f"set {set_id!r} has no readable split parts"
+            + (f" — {len(parts_missing_pdfs)} part(s) have lost their cut PDF"
+               if parts_missing_pdfs else " — run /ingest/split first")
+            + "; refusing to review an empty document list, because the register it produced "
+              "would close over a tender nobody read.")
     if parts and not demo_mode():
         parsed = s01_ingest.ingest_from_parts(
             parts, project_name, on_note=on_note, contexts=_part_contexts(set_id),
@@ -130,6 +148,13 @@ def run_review(
         )
     else:
         parsed = s01_ingest.ingest_review_documents(uploads, project_name, workspace=ws)
+    if parts_missing_pdfs:
+        # Named in the same ledger the approve guard reads, on every path — a part that was split
+        # and then lost its file is unread evidence, not an absence.
+        parsed = parsed.model_copy(update={"unread": [
+            *parsed.unread,
+            *[f"{name}: its split PDF is missing on disk" for name in parts_missing_pdfs],
+        ]})
     final_name = (project_name or parsed.name or DEFAULT_REVIEW_NAME).strip() or DEFAULT_REVIEW_NAME
     slug = tender_slug(final_name)
     if set_id:
@@ -147,9 +172,20 @@ def run_review(
             parsed_json=parsed.model_dump_json(),
         )
 
+        # A chunk of clauses a stage sent and never got an answer for (truncation, a provider
+        # fault) is UNREAD EVIDENCE, recorded in the same ledger the approve guard counts — so a
+        # partial pass can never quietly read as a complete one — and forwarded to the register's
+        # notes so the person reading it sees the gap where they are looking.
+        stage_gaps: list[str] = []
+
+        def gap(note: str) -> None:
+            stage_gaps.append(note)
+            if on_note:
+                on_note(note)
+
         # s02 — commercial-risk summary (draft).
         step("summarising")
-        summary = s02_context_summary.summarise_context(parsed)
+        summary = s02_context_summary.summarise_context(parsed, on_gap=gap)
         store.upsert_document_set(
             conn, set_id=slug, name=final_name, slug=slug, status="ingested",
             summary_json=summary.model_dump_json(),
@@ -161,15 +197,25 @@ def run_review(
         # a criterion someone disabled stops being checked in FUTURE reviews, while past
         # registers still resolve it through the full list.
         library = criteria_store.load(conn, enabled_only=True)
-        departures = s03_criteria_match.match_criteria(parsed, summary, library)
+        departures = s03_criteria_match.match_criteria(parsed, summary, library, on_gap=gap)
 
         # s04 — scope alignment (AI propose + deterministic precedence + input gaps).
         step("scope")
-        scope_items = s04_scope_align.check_scope_alignment(parsed, summary)
+        scope_items = s04_scope_align.check_scope_alignment(parsed, summary, on_gap=gap)
 
         # s05 — program check (program-not-provided guard + AI propose + deterministic recompute).
         step("program")
-        program_items = s05_program_check.check_program(parsed, summary)
+        program_items = s05_program_check.check_program(parsed, summary, on_gap=gap)
+
+        if stage_gaps:
+            # Into the persisted parsed set, where the approve guard reads unread — after the
+            # stages so every gap is caught, before the register so nothing downstream re-reads
+            # a stale parsed_json.
+            parsed = parsed.model_copy(update={"unread": [*parsed.unread, *stage_gaps]})
+            store.upsert_document_set(
+                conn, set_id=slug, name=final_name, slug=slug, status="ingested",
+                parsed_json=parsed.model_dump_json(),
+            )
 
         # s06 — deterministic cash-flow profile (no AI) from the extracted terms.
         step("cashflow")

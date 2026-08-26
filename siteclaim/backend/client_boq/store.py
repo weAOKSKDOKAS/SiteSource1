@@ -2549,10 +2549,17 @@ def save_scope_item(conn: sqlite3.Connection, set_id: str, item: models.ScopeIte
                     *, now: str = "") -> models.ScopeItem:
     """Insert or update one scope line. Assigns an id on first save."""
     if not item.item_id:
-        count = conn.execute(
-            "SELECT COUNT(*) AS n FROM client_boq_scope_items WHERE set_id = ?", (set_id,)
-        ).fetchone()["n"]
-        item = item.model_copy(update={"item_id": f"scope-{count + 1:03d}"})
+        # HIGH-WATER MARK, not COUNT(*): delete_scope_item is a real delete, so after map 3 →
+        # unmap #2 → map a 4th, the count said 2 and the new id was scope-003 — which the upsert
+        # then OVERWROTE onto the existing line, destroying its edited text, its badge and its
+        # accepted flag with no record (an accepted fallback silently reverting re-closes the
+        # freeze gate on a line somebody already signed). The mark never reuses a spent id.
+        row = conn.execute(
+            "SELECT COALESCE(MAX(CAST(substr(item_id, 7) AS INTEGER)), 0) AS n "
+            "FROM client_boq_scope_items WHERE set_id = ? AND item_id LIKE 'scope-%'",
+            (set_id,),
+        ).fetchone()
+        item = item.model_copy(update={"item_id": f"scope-{row['n'] + 1:03d}"})
     item = item.model_copy(update={"updated_at": now or item.updated_at})
     conn.execute(
         """
