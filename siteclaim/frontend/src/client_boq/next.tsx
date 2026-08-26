@@ -92,18 +92,14 @@ export function nextFor(data: SetData): NextAction {
       tab: null, go: null,
     };
   }
-  const scope = unknown(data, "scope", "the scope");
-  if (scope) return scope;
-  if (!data.scope) {
-    return {
-      sentence: "draft the scope — it reads the confirmed positions back out of the register.",
-      tab: "scope", go: "Open Scope",
-    };
-  }
+  // The additions live in the Register now. The gate is `gates.scope`, read authoritatively from
+  // the set row — so a failed scope-draft read does not hide it, and there is one branch, not two:
+  // freezing the additions is the single thing left before pricing.
   if (!data.gates.scope) {
     return {
-      sentence: "approve the scope to unlock pricing.",
-      tab: "scope", go: "Open Scope",
+      sentence: "freeze the additions in the register — its confirmed positions become the offer's " +
+                "scope, and freezing unlocks pricing.",
+      tab: "register", go: "Open Register",
     };
   }
   const route = unknown(data, "decisions", "the routing decisions")

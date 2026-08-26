@@ -345,17 +345,11 @@ function EstimateView({
     return (
       <WaitingOn
         title="The price waits on two gates"
-        action={
-          !data.gates.review ? (
-            <OpenTab setId={data.setId} tab="register">Open Register</OpenTab>
-          ) : (
-            <OpenTab setId={data.setId} tab="scope">Open Scope</OpenTab>
-          )
-        }
+        action={<OpenTab setId={data.setId} tab="register">Open Register</OpenTab>}
       >
         {!data.gates.review
           ? "The register is not closed yet, so nothing downstream of it can be priced. Close it on the Register tab."
-          : "The scope is not approved yet. Approving it is what turns every unanswered query into an answer or a stated priced assumption — on the Scope tab."}
+          : "The additions are not frozen yet. Freezing them is what turns every unanswered query into an answer or a stated priced assumption — in the Register's additions panel."}
       </WaitingOn>
     );
   }

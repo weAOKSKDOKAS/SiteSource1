@@ -111,14 +111,14 @@ function rows(data: SetData): Row[] {
   });
 
   out.push({
-    label: "The scope",
+    label: "The scope additions",
     tone: data.gates.scope ? "done" : data.scope ? "open" : "waiting",
-    tab: "scope",
+    tab: "register",
     detail: data.gates.scope
-      ? "approved"
+      ? "frozen — the register's confirmed positions are the offer's scope"
       : data.scope
-        ? "drafted and waiting for approval"
-        : "not drafted yet",
+        ? "compiled and waiting to be frozen (Register · additions)"
+        : "not compiled yet — open the additions in the register",
   });
 
   out.push({

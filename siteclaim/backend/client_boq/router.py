@@ -2938,7 +2938,7 @@ def post_estimate_scope_approve(req: ScopeApproval, actor: str = Depends(_actor)
         scope = store.load_scope(conn, req.set_id)
         if scope is None:
             raise HTTPException(status_code=404, detail=f"No scope draft for set "
-                                f"{req.set_id!r}; draft the scope on the Scope tab first.")
+                                f"{req.set_id!r}; compile the additions on the Register first.")
         if req.approved:
             pending = store.unaccepted_fallbacks(conn, req.set_id)
             if pending:
@@ -3065,6 +3065,84 @@ def _scope_items_payload(conn, set_id: str) -> dict:
             {"item_id": i.item_id, "title": i.title or i.text[:80]} for i in pending
         ],
     }
+
+
+@router.post("/estimate/scope/compile")
+def post_scope_compile(req: ScopeRunRequest, actor: str = Depends(_actor)) -> dict:
+    """Compile the ADDITIONS (the scope of record) from the register, and keep them in sync with it.
+
+    This is the 'fold into the register' step. The confirmed departures ARE the human's decision to
+    press those positions, so they map into the additions on their own — that is not a machine
+    walking a line into the scope, it is the register's own verdict carried forward. Applied
+    addenda and every open query come with them. It is a SYNC and idempotent: a departure later
+    un-confirmed drops out, an answered query drops out, and a line a person edited or accepted is
+    left exactly as they left it (only auto-managed, source-tagged lines are added or removed).
+
+    The estimate's scope DRAFT (the AI prose that seeds the letter) is ensured here too, because
+    freezing needs it — run inline (one call; the review already ran many), and a draft failure is
+    reported, never silent, without losing the deterministic additions.
+    """
+    conn = store.get_conn()
+    try:
+        gate_note = ""
+        # Soft-gate note (hard mode 409s at the estimate run, not here — compiling is safe to do
+        # early, and the note rides the response so an unread-terms basis is never invisible).
+        if not store.review_is_approved(conn, req.set_id):
+            gate_note = ("the review register is not closed yet — these additions are provisional "
+                         "until it is")
+
+        # The letter-seed DRAFT is a single model call, and a single model call belongs on the job
+        # pool, not blocking this POST (the whole workflow — ingest, split, review, estimate — puts
+        # its model work on a job for exactly that reason). So: DEMO runs it inline because there is
+        # no model to wait on, and LIVE reports ``draft_pending`` so the caller runs ``/estimate/
+        # scope`` as a job and re-compiles. Mapping WAITS on the draft because only the RFI seeds
+        # read it (``_scope_sources`` group 2) — map before it lands and those seeds are lost, and
+        # a re-compile will not overwrite a line already there.
+        draft = store.load_scope(conn, req.set_id)
+        draft_pending = False
+        draft_error = ""
+        if draft is None and not gate_note:
+            if demo_mode():
+                try:
+                    estimate_run.run_scope(req.set_id)
+                    draft = store.load_scope(conn, req.set_id)
+                except Exception as exc:  # noqa: BLE001 — additions still compile without a seed
+                    draft_error = str(exc)
+            else:
+                draft_pending = True
+
+        if not draft_pending:
+            sources = {s["source_ref"]: s for s in _scope_sources(conn, req.set_id)}
+            # Drop stale auto-managed lines (their source is gone: a departure un-confirmed, a
+            # query answered). A human-authored line carries no source_ref and is never touched.
+            for item in store.load_scope_items(conn, req.set_id):
+                if item.source_ref and item.source_ref not in sources:
+                    store.delete_scope_item(conn, req.set_id, item.item_id)
+            mapped = {i.source_ref for i in store.load_scope_items(conn, req.set_id) if i.source_ref}
+            for ref, source in sources.items():
+                if ref in mapped:
+                    continue                  # already in — preserve whatever the person made of it
+                text = source["text"]
+                store.save_scope_item(conn, req.set_id, models.ScopeItem(
+                    section=source["section"], title=source["label"][:120],
+                    badge=models.BADGE_AI if text else models.BADGE_USER,
+                    is_fallback=source["group"] == models.SOURCE_RFI,
+                    accepted=False, text=text, source_ref=ref), now=_now())
+            store.touch_set(conn, req.set_id, actor)
+        payload = {
+            "set_id": req.set_id,
+            "sources": _scope_sources(conn, req.set_id),
+            **{k: v for k, v in _scope_items_payload(conn, req.set_id).items() if k != "set_id"},
+        }
+        if gate_note:
+            payload["gate_note"] = gate_note
+        if draft_pending:
+            payload["draft_pending"] = True
+        if draft_error:
+            payload["draft_error"] = draft_error
+        return payload
+    finally:
+        conn.close()
 
 
 @router.get("/estimate/scope/{set_id}/sources")

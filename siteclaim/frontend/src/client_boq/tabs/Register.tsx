@@ -15,6 +15,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { SetData } from "../App";
 import { api, runJob } from "../api";
 import { Divider, DocTab, Rail, RailFolded, TAB_FOR_JOB, usePanes, usePersisted } from "../chrome";
+import { RegisterAdditions } from "./RegisterAdditions";
 import { PageView } from "../PageView";
 import type {
   CitationRow,
@@ -789,6 +790,19 @@ export function RegisterTab({
             Undecided only
           </label>
         </div>
+
+        {/* THE ADDITIONS — the scope of record, folded in from the old Scope tab. Appears once the
+            register is closed: the confirmed departures ARE the additions, so they compile here on
+            their own, and freezing them is what unlocks the estimate. */}
+        {data.gates.review && (
+          <RegisterAdditions
+            setId={data.setId}
+            frozen={data.gates.scope}
+            onError={onError}
+            onFrozen={onRefresh}
+            onProgress={onProgress}
+          />
+        )}
 
         {/* THE SIGN-OFF THAT NO LONGER COVERS ITS BASIS. The approval is bound to the exact
             parts, addenda, criteria and findings that were signed; an addendum accepted after

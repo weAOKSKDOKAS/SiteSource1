@@ -45,7 +45,6 @@ import { OfferTab } from "./tabs/Offer";
 import { PriceTab } from "./tabs/Price";
 import { RegisterTab } from "./tabs/Register";
 import { RouteTab } from "./tabs/Route";
-import { ScopeTab } from "./tabs/Scope";
 import { SiteTab } from "./tabs/Site";
 import { SourcingTab } from "./tabs/Sourcing";
 import type {
@@ -229,7 +228,8 @@ export default function ClientBoqApp() {
     } else if (state.kind === "review") {
       open("register", "Open the register", "Each finding needs a verdict before anything downstream runs.");
     } else if (state.kind === "scope") {
-      open("scope", "Open the scope", "The scope is drafted. Freezing it is yours.");
+      // The scope draft now surfaces in the Register's additions panel, not a Scope tab of its own.
+      open("register", "Open the register", "The additions are compiled. Freezing them is yours.");
     } else if (state.kind === "scope_split") {
       open("route", "Review the package split", "The priced bill is split. Routing each package is yours.");
     } else if (state.kind === "estimate") {
@@ -1020,7 +1020,6 @@ function SetView({
       stepStates(data?.gates ?? EMPTY_GATES, {
         parts: Boolean(data?.parts?.count),
         register: Boolean(data?.register),
-        scope: Boolean(data?.scope),
         // Either engine. A chip that says WAITS ON THE PRICE about a tender that has been priced
         // is worse than no chip.
         estimate: Boolean(data?.hasEstimate || data?.hasBill),
@@ -1115,15 +1114,6 @@ function SetView({
           />
         ) : tab === "bid" ? (
           <BidTab data={data} onError={onError} onRefresh={refresh} />
-        ) : tab === "scope" ? (
-          <ScopeTab
-            data={data}
-            job={job}
-            railOpen={railOpen}
-            onRefresh={refresh}
-            onError={onError}
-            onProgress={onJob}
-          />
         ) : tab === "site" ? (
           <SiteTab data={data} railOpen={railOpen} onError={onError} />
         ) : tab === "route" ? (

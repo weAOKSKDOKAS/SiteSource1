@@ -673,8 +673,8 @@ function SubmitPanel({
       detail: data.gates.scope
         ? "the scope of record is approved"
         : data.scope
-          ? "a scope is drafted but nobody has approved it (Scope tab)"
-          : "no scope of record yet (Scope tab)" },
+          ? "additions are compiled but nobody has frozen them (Register · additions)"
+          : "no scope of record yet (Register · additions)" },
     { ok: finalReady, label: "Final BQ revision ready",
       detail: finalReady
         ? `${currentRevision?.revision_id} · ${currentRevision?.currency} ${money(currentRevision?.tender_total ?? 0)}`

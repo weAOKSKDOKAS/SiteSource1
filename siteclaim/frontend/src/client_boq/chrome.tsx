@@ -13,7 +13,6 @@ export type TabId =
   | "documents"
   | "register"
   | "bid"
-  | "scope"
   | "site"
   | "route"
   | "sourcing"
@@ -56,7 +55,6 @@ export const TABS: { id: TabId; label: string }[] = [
   { id: "documents", label: "Documents" },
   { id: "register", label: "Register" },
   { id: "bid", label: "Bid" },
-  { id: "scope", label: "Scope" },
   { id: "site", label: "Site" },
   { id: "route", label: "Route" },
   { id: "sourcing", label: "Sourcing" },
@@ -80,7 +78,6 @@ export function stepStates(
   has: {
     parts: boolean;
     register: boolean;
-    scope: boolean;
     estimate: boolean;
     // The routing fork. `proposal` = a route has been proposed for at least one package;
     // `decisions` = a human has chosen at least one. Both are read back from the bridge rather
@@ -163,13 +160,6 @@ export function stepStates(
       : has.register || gates.review
         ? { kind: "open", shown: true }
         : { kind: "waiting", label: "WAITS ON THE REGISTER" },
-    scope: gates.scope
-      ? { kind: "done" }
-      : has.scope
-        ? { kind: "open" }
-        : reviewClear
-          ? { kind: "waiting", label: "NOT YET RUN" }
-          : { kind: "waiting", label: "WAITS ON THE REGISTER" },
     // Site never waits and never blocks. The take-off is a thing you look up, and there is no
     // point at which looking something up should be refused.
     site: has.site ? { kind: "open" } : { kind: "waiting", label: "NO TAKE-OFF YET" },
@@ -245,7 +235,10 @@ export const TAB_FOR_READ: Record<string, TabId> = {
   manifest: "documents",
   register: "register",
   citations: "register",
-  scope: "scope",
+  // The estimate scope draft read. Its findings live in the Register's additions panel now, so a
+  // failed read is surfaced there (and in the standing brief) rather than blanking a chip of its
+  // own — there is no scope chip to blank.
+  scope: "register",
   proposal: "route",
   decisions: "route",
   site: "site",
@@ -261,7 +254,9 @@ export const TAB_FOR_JOB: Record<string, TabId> = {
   brain: "brain",
   ingest: "documents",
   review: "register",
-  scope: "scope",
+  // The scope-draft job (compiling the additions) runs from inside the Register now — its old
+  // Scope tab is gone, so a run in flight lights the Register.
+  scope: "register",
   scope_split: "route",
   estimate: "price",
   // The bridge's whole-pack archive extract. It lands parts in Documents, exactly as an ingest
@@ -271,26 +266,26 @@ export const TAB_FOR_JOB: Record<string, TabId> = {
   archive: "documents",
 };
 
-// THE FOUR THINGS AN ESTIMATOR ACTUALLY DOES, over the eleven steps in the order they happen.
+// THE FOUR THINGS AN ESTIMATOR ACTUALLY DOES, over the ten steps in the order they happen.
 //
 // The order is untouched — it IS the reading order of a tender, and the comment on TABS defends
-// it. What changes is that eleven flat items with a sentence each did not fit on a 1440px screen:
+// it. What changes is that ten flat items with a sentence each did not fit on a 1440px screen:
 // the strip scrolled sideways, so Offer and Closeout were off the right edge, and once you opened
 // Price the auto-scroll put Brain and Documents off the LEFT. A navigation you cannot see the
 // ends of cannot tell you where you are in the job, which is the one thing it is for.
 //
 // So the status sentence comes out of the label and into the title, EXCEPT on the step you are
 // on — where the whole strip has room for it and the "NEXT" line underneath is about to say it
-// anyway. Everything else keeps a one-character mark. Eleven steps then fit at once.
+// anyway. Everything else keeps a one-character mark. Ten steps then fit at once.
 const PHASES: { name: string; steps: TabId[] }[] = [
   { name: "Read the pack", steps: ["brain", "documents", "register"] },
-  { name: "Take it on", steps: ["bid", "scope", "site"] },
+  { name: "Take it on", steps: ["bid", "site"] },
   { name: "Sublet", steps: ["route", "sourcing"] },
   { name: "Price & send", steps: ["price", "offer", "closeout"] },
 ];
 
 /** A step's state as ONE character, plus the sentence for the title. Reserving the width for a
- *  sentence eleven times over is what pushed the ends of the strip off the screen. */
+ *  sentence ten times over is what pushed the ends of the strip off the screen. */
 function markFor(state: StepState) {
   if (state.kind === "done") return { mark: "\u2713", text: "done", cls: "text-cb-ok-dark" };
   if (state.kind === "open") return { mark: "\u25cf", text: "open", cls: "text-cb-brass-text" };
@@ -326,7 +321,7 @@ export function StepStrip({
               pi > 0 && "ml-3 border-l border-cb-border-strong pl-3",
             )}
           >
-            {/* WHERE YOU ARE IN THE JOB, which eleven equal items could never say. The phase you
+            {/* WHERE YOU ARE IN THE JOB, which ten equal items could never say. The phase you
                 are inside is the only one in ink; the rest stay quiet. */}
             <div
               className={cx(

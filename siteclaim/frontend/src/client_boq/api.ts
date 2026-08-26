@@ -924,6 +924,16 @@ export const api = {
   // --- estimate scope (gate 3) --------------------------------------------
   scope: (setId: string) => get<ScopeResponse>(`/estimate/scope/${setId}`),
   runScope: (setId: string) => post<JobState>("/estimate/scope", { set_id: setId }),
+  /** Compile the additions (scope of record) FROM the register and keep them in sync with it —
+   *  the 'fold into the register' step. Confirmed departures, applied addenda and open queries
+   *  become lines; a person's edits and accepts are preserved. Idempotent.
+   *
+   *  `draft_pending` (LIVE only) means the letter-seed draft is a model call the caller must run
+   *  as a job (`runScope`), then compile again — the mapping waits for it so the RFI seed text is
+   *  not lost. DEMO runs the draft inline and never returns `draft_pending`. */
+  compileScope: (setId: string) =>
+    post<ScopeSourcesResponse & { gate_note?: string; draft_error?: string; draft_pending?: boolean }>(
+      "/estimate/scope/compile", { set_id: setId }),
   estimateStatus: (jobId: string) => get<JobState>(`/estimate/status/${jobId}`),
   approveScope: (setId: string, approved = true, amendedSummary?: string) =>
     post<ScopeGateState>("/estimate/scope/approve", {
