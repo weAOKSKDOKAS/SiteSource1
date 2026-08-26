@@ -240,6 +240,15 @@ export function DocumentsTab({
     try {
       await api.approveManifest(data.setId);
       await onRefresh();
+      // Approving is the decision to READ the pack — the split boundaries were reviewed on this
+      // screen BEFORE the button was pressed, so parking on a second "Split" button just to cut
+      // what was already approved is a click with no decision in it. So a FIRST split (nothing cut
+      // yet) flows straight on from approval, carrying the reads as far as the gates allow: split
+      // interprets every part, and the "then run the review" toggle takes it through the review —
+      // the last read before the register's verdicts. A RE-split (parts already exist) stays an
+      // explicit click: it re-spends the interpretation, and a manifest edited for a reason the
+      // person can see should be re-cut when they choose, not on their behalf.
+      if (!parts.length) await split();
     } catch (e: unknown) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -649,14 +658,24 @@ export function DocumentsTab({
             ) : (
               <>
                 <Button variant="brass" onClick={approve} disabled={busy} className="px-[22px]">
-                  Approve
+                  {chain ? "Approve & read the pack" : "Approve & split"}
                 </Button>
                 <Button variant="outline" onClick={() => setEditingBounds(true)} disabled={busy}>
                   Edit page bounds
                 </Button>
+                <label className="flex flex-none cursor-pointer items-center gap-1.5 font-cb-sans text-[10.5px] text-cb-body">
+                  <input
+                    type="checkbox"
+                    checked={chain}
+                    onChange={(e) => setChain(e.target.checked)}
+                    className="accent-cb-brass"
+                  />
+                  then run the review
+                </label>
                 <Consequence>
-                  Locking freezes the parts. Every later step cites these page numbers. Approving
-                  is reversible — Reopen sits here afterwards to correct a boundary.
+                  Locking freezes the parts — every later step cites these page numbers — and reads
+                  each one straight away (the boundaries above were the thing to check). Approving is
+                  reversible: Reopen sits here afterwards to correct a boundary.
                 </Consequence>
               </>
             )}
