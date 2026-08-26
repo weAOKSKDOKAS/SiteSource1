@@ -486,6 +486,14 @@ def confirm_routes(set_id: str, decisions: dict[str, str], *, decided_by: str = 
         raise ValueError("Decide at least one package — an empty confirmation records nothing.")
     bad = {key: route for key, route in decisions.items() if route not in ROUTES}
     if bad:
+        undecided = sorted(key for key, route in bad.items() if not (route or "").strip())
+        if undecided:
+            # A proposal row can carry NO recommendation ("" — never fabricated into one), and the
+            # screen seeds its toggle from it; confirming without picking sends the blank here.
+            raise ValueError(
+                "no route picked for: " + ", ".join(undecided)
+                + " — choose self-perform or sublet on each package before confirming."
+            )
         raise ValueError(
             f"unknown route(s) {bad} — a package is routed 'self_perform' or 'sublet'"
         )

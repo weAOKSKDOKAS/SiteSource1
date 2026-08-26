@@ -46,7 +46,11 @@ def _row_dict(row: sqlite3.Row) -> dict:
         signals = {}
     return {
         "id": row["id"], "package_key": row["package_key"], "trade": row["trade"] or "",
-        "scope_summary": row["scope_summary"] or "", "recommended_route": row["recommended_route"] or "sublet",
+        # "" for a row stored with no recommendation — a default of "sublet" here fabricated a
+        # confident verdict out of an absence, which the UI then seeded its toggle from, so one
+        # Confirm could record an invented route as the human's decision. Undecided reads as
+        # undecided; the repo's rule is that no verdict is ever invented by code.
+        "scope_summary": row["scope_summary"] or "", "recommended_route": row["recommended_route"] or "",
         "rationale": row["rationale"] or "", "signals": signals,
         "chosen_route": row["chosen_route"], "decided_by": row["decided_by"] or "",
         "decided_at": row["decided_at"] or "", "source": row["source"] or "",

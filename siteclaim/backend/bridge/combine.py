@@ -80,11 +80,18 @@ class CombinedPricing(BaseModel):
 
 def compose(set_id: str, *, priced_rows: list[dict], units: list[dict],
             sublet_packages: list[str], self_perform_packages: list[str],
-            awards: list[dict], letter_price: Optional[float] = None) -> CombinedPricing:
+            awards: list[dict], letter_price: Optional[float] = None,
+            sublet_selling_factor: Optional[float] = None) -> CombinedPricing:
     """The pure composition — every input handed in, nothing loaded, fully testable.
 
     ``priced_rows``: the costing engine's rows (``full_ref``, ``amount``). ``units``: the routed
-    units (``package_key`` and the item refs it carries).
+    units (``package_key`` and the item refs it carries). ``sublet_selling_factor``: the company
+    profile's overhead→risk→margin chain (:func:`client_boq.company_profile.selling_factor`) —
+    an award is the subcontractor's COST, and the self-perform rows beside it are SELL, so an
+    un-marked-up award added straight in understated the combined total by the whole commercial
+    chain on every sublet package. ``None`` means the profile cannot price the chain yet: the
+    awards are then a named gap, never quietly counted at cost — the same refusal
+    ``final_pricing._commercial_blockers`` makes at the approval gate.
     """
     result = CombinedPricing(set_id=set_id, letter_price=letter_price,
                              open_questions=list(OPEN_QUESTIONS))
@@ -151,13 +158,33 @@ def compose(set_id: str, *, priced_rows: list[dict], units: list[dict],
                                          displaced_estimate=displaced,
                                          note="award has no levelled total"))
             continue
+        # An award is the subcontractor's COST; the self-perform rows in this same composition are
+        # SELL. The commercial chain converts one into the other, and without it the award may not
+        # enter the total — a cost sitting beside sell reads as a settled number and understates
+        # the tender by the whole overhead→risk→margin chain.
+        if sublet_selling_factor is None:
+            result.gaps.append(
+                f"sublet package {key!r} is awarded to "
+                f"{record['firm_name'] or record['firm_id']} at {award_amount:,.2f} COST, but the "
+                f"company profile's commercial chain (overhead/risk/margin) is not set — the "
+                f"award cannot be marked up to sell, so it is excluded rather than counted at "
+                f"cost. Set the percentages on Company capabilities.")
+            result.lines.append(SideLine(
+                package_key=key, side="sublet", amount=None, items=len(refs),
+                firm_name=record["firm_name"] or record["firm_id"],
+                displaced_estimate=displaced,
+                note=f"award at cost {award_amount:,.2f} — no commercial chain to sell it"))
+            continue
+        sell_amount = round(award_amount * sublet_selling_factor, 2)
         sublet_priced = True
-        sublet_sum += award_amount
+        sublet_sum += sell_amount
         if displaced is not None:
             result.displaced_estimate_total += displaced
         result.lines.append(SideLine(
-            package_key=key, side="sublet", amount=award_amount, items=len(refs),
-            firm_name=record["firm_name"] or record["firm_id"], displaced_estimate=displaced))
+            package_key=key, side="sublet", amount=sell_amount, items=len(refs),
+            firm_name=record["firm_name"] or record["firm_id"], displaced_estimate=displaced,
+            note=(f"award {award_amount:,.2f} × {sublet_selling_factor:g} commercial chain"
+                  if abs(sublet_selling_factor - 1.0) > 1e-9 else "")))
 
     # Self-perform: the priced bill, MINUS the items the sublet packages carry. Exclusion by
     # construction is what makes a double-count impossible rather than merely checked-for.
@@ -238,7 +265,7 @@ def combined_pricing(set_id: str, rev: Optional[int] = None) -> CombinedPricing:
     pipeline — a second implementation of the priced bill is a second source of truth, which is
     the exact failure this seam exists to close.
     """
-    from client_boq import store as cb_store
+    from client_boq import company_profile, store as cb_store
     from client_boq.router import _costing
     from pipeline.routing.split import route_units
 
@@ -248,6 +275,9 @@ def combined_pricing(set_id: str, rev: Optional[int] = None) -> CombinedPricing:
     ref = run_ref_for(set_id)
     state = decisions.stored_decisions(ref)
     awards = award.load_awards(ref)
+    # The commercial chain the awards must pass through before they may sit beside sell-side
+    # rows. None when the profile's percentages are unset — compose then names the gap.
+    factor = company_profile.selling_factor(company_profile.load_profile())
 
     no_bill_reason = ""
     conn = bridge_conn()
@@ -273,7 +303,8 @@ def combined_pricing(set_id: str, rev: Optional[int] = None) -> CombinedPricing:
         ref, priced_rows=priced_rows, units=units,
         sublet_packages=state.get("sublet_packages", []),
         self_perform_packages=state.get("self_perform_packages", []),
-        awards=awards, letter_price=(letter.price if letter else None))
+        awards=awards, letter_price=(letter.price if letter else None),
+        sublet_selling_factor=factor)
     if not priced_rows:
         result.notes.append(
             "no priced bill for this tender yet — the self-perform side is empty, so the combined "

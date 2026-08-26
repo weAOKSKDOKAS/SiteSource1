@@ -244,6 +244,7 @@ def confirm_on(
         "VALUES (?, ?, ?, ?)",
         [(set_id, pid, confirmed_by, stamp) for pid in dict.fromkeys(wanted)],
     )
+    dropped: dict[str, int] = {}
     if changed_basis:
         # The split, routes, shortlist and award are all answers to "what is in this bill?". A
         # different confirmed set makes those snapshots false. They are current-state tables (not
@@ -261,11 +262,34 @@ def confirm_on(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
             ).fetchone()
             if exists:
-                conn.execute(f"DELETE FROM {table} WHERE " +
-                             ("run_ref = ?" if table == "package_routes" else "set_id = ?"),
-                             (set_id,))
+                key_col = "run_ref" if table == "package_routes" else "set_id"
+                count = conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table} WHERE {key_col} = ?", (set_id,)
+                ).fetchone()["n"]
+                if count:
+                    dropped[table] = int(count)
+                conn.execute(f"DELETE FROM {table} WHERE {key_col} = ?", (set_id,))
     conn.commit()
-    return candidates_on(conn, set_id)
+    payload = candidates_on(conn, set_id)
+    # SAID, never silent: propose_routes reports the decisions a re-route invalidated; the deeper
+    # reset here (a different bill basis) destroyed confirmed routes, shortlists and awards with
+    # no message at all — an operator re-ticking the bill to add a daywork schedule lost N routed
+    # decisions and M awards and had to discover it screen by screen.
+    if dropped:
+        human = {
+            "bridge_scopes": "the scope split",
+            "package_routes": "the routing proposal",
+            "bridge_route_decisions": "confirmed route decision(s)",
+            "bridge_shortlists": "shortlist row(s)",
+            "bridge_shortlist_approvals": "shortlist approval(s)",
+            "bridge_package_awards": "award(s)",
+        }
+        payload["dropped"] = dropped
+        payload["dropped_note"] = (
+            "changing the confirmed bill reset downstream state: "
+            + "; ".join(f"{count} {human.get(table, table)}" for table, count in dropped.items())
+            + ". Re-run the split, re-confirm the routes, and re-award any sublet package.")
+    return payload
 
 
 def confirm_bill_parts(

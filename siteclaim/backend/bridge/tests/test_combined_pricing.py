@@ -28,22 +28,46 @@ def _units(**items):
 
 
 def test_the_two_sides_sum_and_the_sublet_items_are_excluded_by_construction():
+    # The award is the subcontractor's COST; the commercial chain converts it to sell before it
+    # may sit beside the sell-side rows. ×1.2 here so the arithmetic shows the markup happening.
     result = combine.compose(
         SET,
         priced_rows=_priced(**{"1.1": 1000.0, "2.1": 500.0, "2.2": 700.0, "3.1": 300.0}),
         units=_units(**{"gi:1": ["1.1"], "gi:2": ["2.1", "2.2"], "gi:3": ["3.1"]}),
         sublet_packages=["gi:2"], self_perform_packages=["gi:1", "gi:3"],
         awards=[{"package_key": "gi:2", "firm_id": "f1", "firm_name": "Sun Fat Drilling",
-                 "total": 950.0}])
+                 "total": 950.0}],
+        sublet_selling_factor=1.2)
 
     assert result.self_perform_total == pytest.approx(1300.0)
-    assert result.sublet_total == pytest.approx(950.0)
-    assert result.combined_total == pytest.approx(2250.0)
+    assert result.sublet_total == pytest.approx(1140.0), "950 cost × 1.2 commercial chain"
+    assert result.combined_total == pytest.approx(2440.0)
     assert result.gaps == [] and result.double_counts == []
     # the displaced estimate is SHOWN beside the award, not added to it
     sublet_line = next(l for l in result.lines if l.package_key == "gi:2")
+    assert sublet_line.amount == pytest.approx(1140.0)
+    assert "950" in sublet_line.note and "1.2" in sublet_line.note, "the chain is shown on the line"
     assert sublet_line.displaced_estimate == pytest.approx(1200.0)
     assert result.displaced_estimate_total == pytest.approx(1200.0)
+
+
+def test_an_award_with_no_commercial_chain_is_a_named_gap_not_a_cost_counted_as_sell():
+    """The company profile's percentages unset → selling_factor None → the award may NOT enter the
+    total at cost. It understated the tender by the whole overhead→risk→margin chain and read as a
+    settled number; now it is a gap that names the fix (set the percentages)."""
+    result = combine.compose(
+        SET, priced_rows=_priced(**{"1.1": 1000.0, "2.1": 500.0}),
+        units=_units(**{"gi:1": ["1.1"], "gi:2": ["2.1"]}),
+        sublet_packages=["gi:2"], self_perform_packages=["gi:1"],
+        awards=[{"package_key": "gi:2", "firm_id": "f1", "firm_name": "Sun Fat Drilling",
+                 "total": 950.0}],
+        sublet_selling_factor=None)
+
+    assert result.sublet_total is None, "a cost with no chain is not $950 of subcontract sell"
+    assert result.combined_total == pytest.approx(1000.0), "the floor excludes it"
+    assert any("commercial chain" in g and "Company capabilities" in g for g in result.gaps)
+    line = next(l for l in result.lines if l.package_key == "gi:2")
+    assert line.amount is None and "no commercial chain" in line.note
 
 
 def test_a_sublet_package_with_no_award_is_a_named_gap_not_an_estimate_number():

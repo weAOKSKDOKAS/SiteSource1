@@ -177,6 +177,17 @@ def build_current(set_id: str, rev: Optional[int] = None) -> dict:
     has_sublet = any(route == "sublet" for route in decision_by_key.values())
     blockers.extend(_commercial_blockers(profile, has_sublet))
     factor = company_profile.selling_factor(profile)
+    # The mirror of _commercial_blockers on the SELF-PERFORM side. A costing model with no markup
+    # rows (or a mistyped input contributing 0%) multiplies out to a selling factor of 1.0 and
+    # prices the whole tender at cost — MarkupStep.rate() reads a missing input as 0.0 without
+    # raising, so nothing upstream refuses. A missing sublet margin was a hard blocker here while
+    # selling our own work at cost was approvable and submittable; now neither is.
+    own_factor = costing["model"].selling_factor()
+    if own_factor <= 1.0:
+        blockers.append(
+            f"the costing model's commercial chain multiplies out to ×{own_factor:g} — "
+            "self-perform work would be sold at (or below) cost. Check the markup steps and "
+            "their inputs on the Costing model screen.")
 
     input_hashes = {
         "bq": _hash(bill.model_dump()),
@@ -578,13 +589,22 @@ def latest(set_id: str) -> Optional[dict]:
 def state(set_id: str, rev: Optional[int] = None) -> dict:
     live = build_current(set_id, rev)
     saved = revisions(set_id)
-    newest = saved[0] if saved else None
+    # The revision the operator can act on is the one whose inputs MATCH THE LIVE ONES, wherever
+    # it sits in the history — not the highest number. `persist_current` is keyed on
+    # UNIQUE(set_id, input_hash) and returns the existing row on identical inputs, so after
+    # freeze → change → freeze → revert the live hash equals an OLDER revision; taking
+    # max(revision_no) as `latest` made `stale` true forever, with the freeze button returning
+    # the same old row and changing nothing — approve and submit were unreachable with no
+    # on-screen way out. Resolved by hash: `latest` is the matching revision when one exists,
+    # else the newest (so a genuinely stale screen still shows what it is stale against).
+    current = next((r for r in saved if r.get("input_hash") == live.get("input_hash")), None)
+    newest = current or (saved[0] if saved else None)
     return {
         "set_id": live["set_id"],
         "live": live,
         "latest": newest,
         "revision_count": len(saved),
-        "stale": bool(newest and newest.get("input_hash") != live.get("input_hash")),
+        "stale": bool(saved) and current is None,
         "waiting_on": live["blockers"],
     }
 

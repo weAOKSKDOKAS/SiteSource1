@@ -15,6 +15,7 @@ nothing is added to any ``client_boq_*`` table.
 from __future__ import annotations
 
 import sqlite3
+from typing import Optional
 
 from pipeline.llm_client import demo_mode
 

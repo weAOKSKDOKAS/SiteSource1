@@ -435,7 +435,7 @@ def assemble_handover(set_id: str) -> dict:
     """
     from client_boq import store as cb_store
 
-    from bridge import decisions, parts as parts_mod, submission
+    from bridge import award as award_mod, decisions, parts as parts_mod, submission
     from bridge.identity import set_name
 
     ref = run_ref_for(set_id)
@@ -458,8 +458,24 @@ def assemble_handover(set_id: str) -> dict:
     self_perform = decision_state.get("self_perform_packages", [])
     approval = submission.load_final_approval(ref)
     submitted = submission.load_submission(ref)
+    awards = award_mod.load_awards(ref)
     confirmed_positions = (
         [it for it in register.items if it.status == "confirmed"] if register else [])
+
+    # The price the job will actually run against is the SUBMITTED one — frozen from the final
+    # revision at record_submission — not the legacy letter's self-perform-only estimate. The
+    # letter is the fallback for an old tender submitted before final pricing existed, and a
+    # tender with neither says so in `missing` rather than handing over a document with no price
+    # and no statement that a price is absent.
+    if submitted is not None and submitted.get("price_snapshot") is not None:
+        price_section = {"price": submitted["price_snapshot"],
+                         "price_str": submitted["price_str"] or "",
+                         "source": "the submitted offer (frozen at submission)"}
+    elif letter is not None and letter.price is not None:
+        price_section = {"price": letter.price, "price_str": letter.price_str or "",
+                         "source": "the estimate letter (no submitted price was recorded)"}
+    else:
+        price_section = {"price": None, "price_str": "", "source": ""}
 
     missing: list[str] = []
     if not bill_parts:
@@ -472,14 +488,22 @@ def assemble_handover(set_id: str) -> dict:
         missing.append("review register — the review never ran, so there are no confirmed positions")
     if submitted is None:
         missing.append("submission record — this tender was not recorded as submitted")
+    if price_section["price"] is None:
+        missing.append("tendered price — neither a submitted price nor a letter price exists")
+    if sublet and not awards:
+        missing.append("sublet award(s) — packages are routed sublet but no award is recorded")
 
     sections = {
         "tender": {"name": name, "status": (outcome or {}).get("status", "no outcome recorded"),
                    "outcome_notes": (outcome or {}).get("outcome_notes", "")},
         "approval": approval,
         "submission": submitted,
-        "price": {"price": letter.price if letter else None,
-                  "price_str": letter.price_str if letter else ""},
+        "price": price_section,
+        "awards": [
+            {"package_key": a["package_key"], "firm_name": a["firm_name"] or a["firm_id"],
+             "total": a.get("evaluated_total") if a.get("evaluated_total") is not None
+             else a.get("total")}
+            for a in awards],
         "estimate_totals": estimate.totals.model_dump() if estimate else None,
         "bill_parts": bill_parts,
         "scope_of_record": [
@@ -533,8 +557,15 @@ def _handover_markdown(s: dict, ready: bool, missing: list[str]) -> str:
                 f"- Proof: {sub['proof'] or '—'}"]
 
     price = s["price"]
+    out += ["", "## Price"]
     if price["price"] is not None:
-        out += ["", "## Price", f"- Tendered price: {price['price_str'] or price['price']}"]
+        out.append(f"- Tendered price: {price['price_str'] or price['price']}"
+                   + (f" — from {price['source']}" if price.get("source") else ""))
+    else:
+        # An absent price is a STATED absence — a handover with no price section at all read as
+        # complete, and the job started against a number nobody could find.
+        out.append("- Tendered price: NOT RECORDED — neither a submitted price nor a letter "
+                   "price exists for this tender")
     tot = s["estimate_totals"]
     if tot:
         out += [f"- Cost baseline: direct {tot['total_direct']}, indirect {tot['total_indirect']}, "
@@ -559,7 +590,17 @@ def _handover_markdown(s: dict, ready: bool, missing: list[str]) -> str:
         if s["self_perform_packages"]:
             out.append(f"- Self-perform: {', '.join(s['self_perform_packages'])}")
         if s["sublet_packages"]:
-            out.append(f"- Sublet (award per package downstream): {', '.join(s['sublet_packages'])}")
+            # The award per package, WITH the firm and the money — a list of bare package keys
+            # handed the site team the question ("who won it, for how much?") instead of the answer.
+            awarded = {a["package_key"]: a for a in s.get("awards", [])}
+            for key in s["sublet_packages"]:
+                record = awarded.get(key)
+                if record:
+                    total = (f"{record['total']:,.2f}" if record.get("total") is not None
+                             else "no total recorded")
+                    out.append(f"- Sublet {key}: awarded to {record['firm_name']} ({total})")
+                else:
+                    out.append(f"- Sublet {key}: NO AWARD RECORDED")
 
     if s["lessons"]:
         out += ["", "## Lessons learned", *[f"- [{l['category']}] {l['lesson']}" for l in s["lessons"]]]
