@@ -632,6 +632,9 @@ export interface WorkingBill {
   loading_total: number;
   total_build_up: number;
   margin_pct: number;
+  /** Where the margin came from: "the costing model's commercial chain" when the caller stated
+   *  none (the backend default), or "stated by the caller". Rendered so a 0% chain is visible. */
+  margin_source?: string;
   tendered_total: number;
 }
 
@@ -1250,6 +1253,10 @@ export interface CostingResponse extends ModelDeclarations {
   model: CostingModelShape;
   /** Dotted path → `book` | `yours`. Empty means this tender has changed nothing. */
   marks: Record<string, string>;
+  /** The model's own diagnosis — a markup step whose input is missing contributes 0% WITHOUT
+   *  raising, so a chain quietly selling at cost was invisible here while the library editor
+   *  showed it. Rendered beside the selling factor. */
+  model_problems: string[];
   using_own_model: boolean;
   quantities: Record<string, { role: string; full_ref: string; description: string; value: number; unit: string; why: string; confirmed: boolean }>;
   unmatched_roles: string[];
@@ -1857,11 +1864,19 @@ export interface ScopeDraft {
   clarifying_questions: string[];
 }
 
+// Matches _scope_payload exactly. The old declaration said `draft`/`approved`; the endpoint has
+// always returned `scope`/`scope_approved`, so both declared fields were permanently undefined —
+// masked only because every consumer tested the object for truthiness (trap 15: a type that lies
+// converts a question the compiler would ask into one nobody asks).
 export interface ScopeResponse {
   set_id: string;
-  draft: ScopeDraft;
+  /** Whether the review register is approved — read from the store, never asserted; a
+   *  REVIEW_GATE=soft bypass reads false here. */
+  review_approved: boolean;
+  scope_approved: boolean;
+  summary_of_record: string;
+  scope: ScopeDraft;
   amended_summary: string;
-  approved: boolean;
 }
 
 // --- the scope of record, item by item (the freeze gate) -------------------

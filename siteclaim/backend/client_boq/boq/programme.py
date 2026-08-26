@@ -382,9 +382,20 @@ def _non_convergence_checks(programme: Programme, model: CostingModel) -> list[C
     settings = model.method
     checks: list[Check] = []
 
+    # No band at all: `derive` returned early (an unmatched quantity role — a bill wording the
+    # matcher did not recognise, reported by Quantities.problems()). Every message below quotes
+    # the band, so reaching them with None was an AttributeError → a 500 on GET /costing the
+    # moment a site_groups source existed. A missing band is a CHECK RESULT, not a crash.
+    if band is None:
+        checks.append(Check(
+            key="band_confidence", verdict="marginal", value=0.0,
+            message=("no production band was selected — the bill's quantities did not resolve "
+                     "(see the quantity mapping's problems), so the band checks cannot run")))
+        return checks
+
     # 2. Is the band being used outside the data behind it?
     departure = 0.0
-    if band and band.calibration_depth_m:
+    if band.calibration_depth_m:
         departure = programme.quantities.mean_hole_depth_m / band.calibration_depth_m - 1.0
     if abs(departure) > settings.depth_departure_threshold:
         checks.append(Check(

@@ -2846,9 +2846,17 @@ class ScopeGateState(BaseModel):
 
 
 def _scope_payload(set_id: str, scope) -> dict:
+    # READ, never asserted: this used to hard-code review_approved: True on every scope response,
+    # including runs that only passed on the REVIEW_GATE=soft bypass — the one place the design
+    # insists a soft bypass must never read as approval.
+    conn = store.get_conn()
+    try:
+        review_approved = store.review_is_approved(conn, set_id)
+    finally:
+        conn.close()
     return {
         "set_id": set_id,
-        "review_approved": True,
+        "review_approved": review_approved,
         "scope_approved": scope.approved,
         "summary_of_record": scope.summary_of_record(),
         "scope": scope.draft.model_dump(),
@@ -3823,12 +3831,28 @@ def _rate_inputs(stored: dict) -> tuple[dict, dict]:
     return build_ups, carried
 
 
+def _margin_in_force(conn, set_id: str, margin_pct: Optional[float]) -> tuple[float, str]:
+    """The margin the pricing actually runs at, and where it came from.
+
+    ``None`` (the caller stated nothing) resolves to the EFFECTIVE COSTING MODEL's commercial
+    chain, as a percentage — the same chain the Costing tab prices with. The old default of a
+    literal 0.0 made every screen that forgot to thread a margin price at cost and label the
+    figure "tendered", with nothing on screen saying the margin was zero.
+    """
+    if margin_pct is not None:
+        return margin_pct, "stated by the caller"
+    model = boq_model.effective(store.load_library_model(conn), store.load_set_model(conn, set_id))
+    return round((model.selling_factor() - 1.0) * 100.0, 6), "the costing model's commercial chain"
+
+
 @router.get("/boq/{set_id}/priced")
-def get_priced_bill(set_id: str, rev: Optional[int] = None, margin_pct: float = 0.0) -> dict:
+def get_priced_bill(set_id: str, rev: Optional[int] = None,
+                    margin_pct: Optional[float] = None) -> dict:
     """The bill, priced from the stored build-ups and rates."""
     conn = store.get_conn()
     try:
         bill = _bill_or_404(conn, set_id, rev)
+        margin_pct, margin_source = _margin_in_force(conn, set_id, margin_pct)
         stored = store.load_bill_rates(conn, set_id, bill.rev)
         rate_rows = rates_store.load(conn)
         # THE POOL REACHES THE RATES. `price_bill` has taken a `spread=` argument since it was
@@ -3844,16 +3868,18 @@ def get_priced_bill(set_id: str, rev: Optional[int] = None, margin_pct: float = 
     priced = boq_pricing.price_bill(bill, build_ups, rates=rate_rows, margin_pct=margin_pct,
                                     carried=carried, spread=sweep.spread_lines(),
                                     loadings=sweep.loadings())
-    return {"set_id": set_id, "rev": bill.rev, **priced.model_dump()}
+    return {"set_id": set_id, "rev": bill.rev, "margin_source": margin_source,
+            **priced.model_dump()}
 
 
 @router.get("/boq/{set_id}/checks")
-def get_bill_checks(set_id: str, rev: Optional[int] = None, margin_pct: float = 0.0,
+def get_bill_checks(set_id: str, rev: Optional[int] = None, margin_pct: Optional[float] = None,
                     fee_pct: Optional[float] = None) -> dict:
     """Run the deterministic guards over the priced bill. Each names the clause it enforces."""
     conn = store.get_conn()
     try:
         bill = _bill_or_404(conn, set_id, rev)
+        margin_pct, _margin_source = _margin_in_force(conn, set_id, margin_pct)
         stored = store.load_bill_rates(conn, set_id, bill.rev)
         rate_rows = rates_store.load(conn)
         pending = store.bill_review_pending(conn, set_id, bill.rev)
@@ -4848,6 +4874,8 @@ def post_group_preview(req: GroupPreviewRequest) -> dict:
     try:
         schedule, _meta = store.load_station_schedule(conn, req.set_id)
         book = store.load_output_book(conn)
+        effective_model = boq_model.effective(store.load_library_model(conn),
+                                              store.load_set_model(conn, req.set_id))
     finally:
         conn.close()
 
@@ -4863,8 +4891,12 @@ def post_group_preview(req: GroupPreviewRequest) -> dict:
     # What the as-built corpus says a group of this ROCK FRACTION takes, beside what these outputs
     # give. The band table is the production driver; before this it never reached the group path at
     # all, and a group's speed came from two flat norms and a depth curve the data does not support.
+    # Calibrated against the TENDER'S EFFECTIVE MODEL — its band table and its set-up allowance —
+    # not the shipped regression figures: an estimator who edits either got a divergence computed
+    # against numbers the pricing no longer uses.
     calibration = boq_groups.band_calibration(
-        group, setup_days_per_hole=boq_empirical.FITTED.setup_days_per_hole)
+        group, bands=effective_model.bands,
+        setup_days_per_hole=effective_model.value("setup_days_per_hole"))
     return {
         "ready": True,
         "sources": source_dump,
@@ -5543,7 +5575,7 @@ def _trace_terms(build, rate_rows) -> list[dict]:
 
 @router.get("/price/{set_id}/trace/{full_ref}")
 def get_rate_trace(set_id: str, full_ref: str, rev: Optional[int] = None,
-                   margin_pct: float = 0.0) -> dict:
+                   margin_pct: Optional[float] = None) -> dict:
     """How this rate was reached, as a tree that opens all the way down to a page.
 
     Every leaf says whether it came from a document, a person or the library, and ``problems`` names
@@ -5553,6 +5585,7 @@ def get_rate_trace(set_id: str, full_ref: str, rev: Optional[int] = None,
     conn = store.get_conn()
     try:
         bill, item = _coverage_or_404(conn, set_id, rev, full_ref)
+        margin_pct, _margin_source = _margin_in_force(conn, set_id, margin_pct)
         rates = store.load_bill_rates(conn, set_id, bill.rev)
         schedule, _meta = store.load_station_schedule(conn, set_id)
         groups = store.load_hole_groups(conn, set_id, bill.rev)
@@ -6311,7 +6344,17 @@ def _costing(conn, set_id: str, rev: Optional[int],
                 f"{', '.join(ungrouped[:6])}{'…' if len(ungrouped) > 6 else ''}")
 
         _criteria, check_refs = store.load_site_criteria(conn, set_id)
-        filled_groups = [boq_groups.summarise(group, schedule) for group in hole_groups]
+        # THE BOOK REACHES THE MONEY. `apply_to_group` resolves every output field a group does
+        # not override from the editable output book — exactly what the Groups screen and
+        # `/site/preview` already show. Summarising alone here priced from the RAW stored values,
+        # so an edited norm moved every Site screen and never moved a rate, and a group added with
+        # `+ Group` (stored soil_output 0.0) read ready on Site while this path blocked the
+        # programme choice for a missing output nobody could see.
+        the_book = store.load_output_book(conn)
+        filled_groups = [
+            boq_outputs.apply_to_group(boq_groups.summarise(group, schedule), the_book)[0]
+            for group in hole_groups
+        ]
         for group in filled_groups:
             member_classes = {
                 station_classes.get(name, {}).get("access_class", "")
@@ -6722,6 +6765,11 @@ def get_costing(set_id: str, rev: Optional[int] = None) -> dict:
     return {
         "set_id": set_id, "rev": parts["bill"].rev,
         "model": parts["model"].model_dump(),
+        # The model's own diagnosis, on the payload that prices with it. A markup step whose input
+        # was mistyped contributes 0% WITHOUT raising (MarkupStep.rate reads a missing name as
+        # 0.0), so a chain quietly selling at cost was indistinguishable on screen from a correct
+        # one — the library editor showed problems() and the tender's own costing never did.
+        "model_problems": parts["model"].problems(),
         # Empty when this tender is still on the library's model — which is itself the answer to
         # "has anybody changed anything here".
         "marks": boq_model.compare(parts["library"], parts["own"]),
@@ -6793,13 +6841,21 @@ def get_mobilisation(set_id: str, rev: Optional[int] = None,
     confirming one is the estimator's act through the ProgrammeChoice this screen already carries.
     A tender with no confirmed take-off gets a named waiting state, not an empty answer.
     """
+    def _waiting(reason: str) -> dict:
+        # The FULL MobComparison shape with the reason on top — a waiting return that carried only
+        # three keys crashed the Costing tab (the screen destructures `notes` and reads `.length`
+        # before its strategies guard), so every branch answers with the same shape the full path
+        # does. The type is the contract; a waiting state is not an excuse to answer with less.
+        return {"set_id": set_id,
+                **boq_mobilisation.MobComparison(radius_m=radius_m).model_dump(),
+                "cheapest": None, "waiting_on": reason}
+
     conn = store.get_conn()
     try:
         schedule, _meta = store.load_station_schedule(conn, set_id)
         if schedule is None:
-            return {"set_id": set_id, "strategies": [], "clusters": [],
-                    "waiting_on": "the station schedule has not been read yet — the mobilisation "
-                                  "strategy needs to know where the holes are"}
+            return _waiting("the station schedule has not been read yet — the mobilisation "
+                            "strategy needs to know where the holes are")
         station_classes = {name: (row.get("access_class") or "")
                            for name, row in store.load_station_classes(conn, set_id).items()}
         try:
@@ -6809,9 +6865,8 @@ def get_mobilisation(set_id: str, rev: Optional[int] = None,
     finally:
         conn.close()
     if parts is None:
-        return {"set_id": set_id, "strategies": [], "clusters": [],
-                "waiting_on": "no priced bill yet — a strategy is only meaningful once the "
-                              "programme prices, so import the bill first"}
+        return _waiting("no priced bill yet — a strategy is only meaningful once the "
+                        "programme prices, so import the bill first")
     comparison = boq_mobilisation.compare(
         schedule, station_classes, parts["band_programme"], parts["model"], radius_m=radius_m)
     return {"set_id": set_id, **comparison.model_dump(), "cheapest": (

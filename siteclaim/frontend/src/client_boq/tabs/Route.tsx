@@ -575,14 +575,18 @@ export function RouteTab({
               ))}
             </div>
           )}
-          {gate ? (
-            // The no-padlock rule: the tab stays open and states the gate in the backend's own
-            // words, because that sentence names which gate refused and why.
-            <Card className="border-cb-brass-line bg-cb-warm">
+          {/* The gate card sits ABOVE the step, never in place of it. It used to replace the
+              whole block — and the only button that clears the gate state (Propose again) was
+              inside the block it replaced, so a 409 on Confirm (a register edit making the bid
+              basis stale, say) trapped the operator with a message and no control: only a full
+              reload brought the buttons back. */}
+          {gate && (
+            <Card className="mb-3 border-cb-brass-line bg-cb-warm">
               <SectionLabel>Waiting on the review gate</SectionLabel>
               <p className="mt-1 text-[12px] leading-relaxed text-cb-body">{gate}</p>
             </Card>
-          ) : !split ? (
+          )}
+          {!split ? (
             <p className="text-[12px] text-cb-faint">Waits on the split above.</p>
           ) : (
             <div className="space-y-3">

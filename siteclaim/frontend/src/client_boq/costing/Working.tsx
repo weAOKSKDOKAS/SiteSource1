@@ -80,7 +80,16 @@ export function WorkingView({
           <h1 className="font-cb-serif text-[20px] font-semibold text-cb-ink-text">Working</h1>
           <span className="font-cb-mono text-[10px] text-cb-muted">
             rev {bill.rev} · tendered {money(bill.tendered_total)} · spread{" "}
-            {money(bill.spread_total)} · loadings {money(bill.loading_total)}
+            {money(bill.spread_total)} · loadings {money(bill.loading_total)} ·{" "}
+            <span
+              title={bill.margin_source
+                ? `Margin from ${bill.margin_source}.`
+                : undefined}
+              className={bill.margin_pct <= 0 ? "font-semibold text-cb-bad-dark" : undefined}
+            >
+              margin {bill.margin_pct.toFixed(1)}%
+              {bill.margin_pct <= 0 && " — AT COST"}
+            </span>
           </span>
           {unpriced.length > 0 && (
             <span className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-bad-dark">

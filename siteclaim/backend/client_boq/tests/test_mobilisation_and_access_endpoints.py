@@ -38,11 +38,21 @@ class TestMobilisationEndpoint:
         assert body["strategies"] == []
         assert "station schedule has not been read" in body["waiting_on"]
 
+    def test_a_waiting_state_still_answers_with_the_full_shape(self, client):
+        """A waiting return that carried only three keys crashed the Costing tab — the screen
+        destructures `notes` and reads `.length` before its strategies guard. The type is the
+        contract: every branch answers with every field the full path does."""
+        body = client.get(f"{BASE}/costing/no-such-set/mobilisation").json()
+        for field in ("clusters", "strategies", "cheapest_key", "radius_m", "notes", "cheapest"):
+            assert field in body, f"the waiting state dropped {field!r}"
+        assert body["notes"] == [] and body["cheapest"] is None
+
     def test_a_schedule_but_no_bill_says_it_needs_the_bill(self, client):
         _schedule(client, "mob-nobill", TWO_POCKETS)
         body = client.get(f"{BASE}/costing/mob-nobill/mobilisation").json()
         assert body["strategies"] == []
         assert "no priced bill" in body["waiting_on"]
+        assert body["notes"] == [] and body["cheapest"] is None, "full shape on this branch too"
 
     def test_with_a_bill_it_returns_costed_strategies_and_a_marked_cheapest(self, client):
         from client_boq.tests._bqfixture import build_bill_workbook

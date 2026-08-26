@@ -93,6 +93,7 @@ export function OfferTab({
           <FinalPricingPanel
             setId={data.setId}
             pricing={finalPricing}
+            pricingError={data.submission?.final_pricing_error || undefined}
             onError={onError}
             onRefresh={onRefresh}
           />
@@ -161,6 +162,7 @@ export function OfferTab({
           <FinalPricingPanel
             setId={data.setId}
             pricing={finalPricing}
+            pricingError={data.submission?.final_pricing_error || undefined}
             onError={onError}
             onRefresh={onRefresh}
           />
@@ -408,16 +410,37 @@ function Bullets({ items }: { items: string[] }) {
 function FinalPricingPanel({
   setId,
   pricing,
+  pricingError,
   onError,
   onRefresh,
 }: {
   setId: string;
   pricing: FinalPricingState | null;
+  /** The backend's captured reason when final_pricing.state() itself failed. A read that FAILED
+   *  is not a step that has not run — the same distinction the letter panel already makes — and
+   *  rendering the "not reached yet" copy for a 500 pointed the operator at steps that were
+   *  already done. */
+  pricingError?: string;
   onError: (message: string) => void;
   onRefresh?: () => Promise<void> | void;
 }) {
   const [building, setBuilding] = useState(false);
   if (!pricing) {
+    if (pricingError) {
+      return (
+        <section className="rounded-cb-card border border-cb-bad bg-cb-bad-tint p-[14px]">
+          <SectionLabel>FINAL BQ</SectionLabel>
+          <p className="mt-1 font-cb-sans text-[11px] leading-[1.55] text-cb-bad-dark">
+            The final BQ could not be read — this is the engine failing, not a missing step.
+            Whatever is imported and confirmed is still there; retry once the fault below is
+            addressed.
+          </p>
+          <p className="mt-2 font-cb-mono text-[10px] leading-[1.5] text-cb-bad-dark">
+            {pricingError}
+          </p>
+        </section>
+      );
+    }
     return (
       <section className="rounded-cb-card border border-cb-amber bg-cb-negotiated/40 p-[14px]">
         <SectionLabel>FINAL BQ</SectionLabel>

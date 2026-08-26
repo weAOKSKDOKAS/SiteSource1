@@ -501,7 +501,7 @@ export const api = {
   ingestDocument(setId: string, files: File[], kind = "correction", ref = ""): Promise<{
     set_id: string; doc_id: string; kind: string; ref: string; seq: number; letter: string;
     changes: unknown[]; mappings: { filename: string; part_id: string }[];
-    unmatched: string[]; notes: string[]; advisory: string; requires_gate: boolean;
+    unmatched: string[]; notes: string; advisory: string; requires_gate: boolean;
   }> {
     const form = new FormData();
     form.append("set_id", setId);
@@ -514,7 +514,9 @@ export const api = {
       handle<{
         set_id: string; doc_id: string; kind: string; ref: string; seq: number; letter: string;
         changes: unknown[]; mappings: { filename: string; part_id: string }[];
-        unmatched: string[]; notes: string[]; advisory: string; requires_gate: boolean;
+        // `notes` is a STRING on the wire (AddendumPlan.notes: str) — it was declared string[]
+        // here, a lie nothing rendered yet; honest before anything does.
+        unmatched: string[]; notes: string; advisory: string; requires_gate: boolean;
       }>(r));
   },
   /** The gate: each approved replacement becomes a NEW revision (Rev 0 survives Rev 1). The
@@ -530,13 +532,19 @@ export const api = {
   // --- the working (§10) — engine B, where the sweep and the loadings land -----
   /** The bill priced from the STORED build-ups and rates — the engine the sweep's spread and
    *  routed loadings actually reach. A different engine from `costing()`; §10 renders this one. */
-  workingBill: (setId: string, marginPct = 0) =>
-    get<WorkingBill>(`/boq/${setId}/priced?margin_pct=${marginPct}`),
-  billChecks: (setId: string, marginPct = 0) =>
-    get<BillChecksResponse>(`/boq/${setId}/checks?margin_pct=${marginPct}`),
-  rateTrace: (setId: string, fullRef: string, marginPct = 0) =>
+  /** Omitting the margin lets the BACKEND default it from the costing model's commercial chain —
+   *  the old `= 0` default priced every screen that forgot to thread a margin at cost and
+   *  labelled the figure "tendered". State a margin only to override the model's. */
+  workingBill: (setId: string, marginPct?: number) =>
+    get<WorkingBill>(
+      `/boq/${setId}/priced${marginPct !== undefined ? `?margin_pct=${marginPct}` : ""}`),
+  billChecks: (setId: string, marginPct?: number) =>
+    get<BillChecksResponse>(
+      `/boq/${setId}/checks${marginPct !== undefined ? `?margin_pct=${marginPct}` : ""}`),
+  rateTrace: (setId: string, fullRef: string, marginPct?: number) =>
     get<RateTraceResponse>(
-      `/price/${setId}/trace/${encodeURIComponent(fullRef)}?margin_pct=${marginPct}`),
+      `/price/${setId}/trace/${encodeURIComponent(fullRef)}`
+      + (marginPct !== undefined ? `?margin_pct=${marginPct}` : "")),
   rateCoverage: (setId: string, fullRef: string) =>
     get<CoverageResponse>(`/price/${setId}/coverage/${encodeURIComponent(fullRef)}`),
   /** A person's tick: "my number carries this head". Never pre-ticked; `basisKey` names WHICH

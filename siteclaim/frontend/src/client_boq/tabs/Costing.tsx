@@ -156,6 +156,18 @@ export function Costing({
           </Banner>
         )}
 
+        {/* The model's own diagnosis, on the tender that prices with it. A markup step whose
+            input is missing contributes 0% without raising — a chain quietly selling at cost
+            looked identical to a correct one here while the library editor showed the problem. */}
+        {(data.model_problems ?? []).length > 0 && (
+          <Banner tone="warn">
+            <p className="font-semibold">The costing model in force has problems.</p>
+            {(data.model_problems ?? []).map((p) => (
+              <p key={p}>• {p}</p>
+            ))}
+          </Banner>
+        )}
+
         {!data.site_readiness.ready && data.site_readiness.blockers.length > 0 && (
           <Banner tone="warn">
             <p className="font-semibold">Site/maps costing is not ready for a final offer.</p>
@@ -693,7 +705,13 @@ function Mobilisation({
   }
   if (!data) return null;
 
-  const { strategies, clusters, cheapest_key, notes } = data;
+  // Defensive against an older backend answering a waiting state with a thin payload — the type
+  // says these are always present, but this screen white-screened once on exactly that gap, and a
+  // wire is not a compiler (trap 15's lesson from the other direction).
+  const strategies = data.strategies ?? [];
+  const clusters = data.clusters ?? [];
+  const notes = data.notes ?? [];
+  const cheapest_key = data.cheapest_key ?? "";
   const holes = clusters.reduce((sum, c) => sum + c.holes, 0);
 
   return (

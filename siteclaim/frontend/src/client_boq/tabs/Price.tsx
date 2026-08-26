@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { SetData } from "../App";
-import { api, runJob } from "../api";
+import { api, isNotYet, readFailure, runJob } from "../api";
 import { Divider, DocTab, Rail, RailFolded, TAB_FOR_JOB, usePanes, usePersisted } from "../chrome";
 import { PageView } from "../PageView";
 import type {
@@ -185,6 +185,10 @@ function EstimateView({
   // they are the same subject at two stages — and in LIVE you cannot have the second without
   // building the first.
   const [loaded, setLoaded] = useState<{ schedule: EstimateScheduleInput; margin: number } | null>(null);
+  // A schedule READ that failed — not a schedule that does not exist. GET /estimate/schedule
+  // never 404s (`saved: false` is a normal payload), so a catch here is a real fault; presenting
+  // an empty editor at 0% margin on that path turned a read that did not happen into a price.
+  const [scheduleReadFailed, setScheduleReadFailed] = useState("");
   const [savedMeta, setSavedMeta] = useState<{ at: string | null; by: string }>({ at: null, by: "" });
   const [rates, setRates] = useState<RateRowFull[]>([]);
   const [company, setCompany] = useState<CompanySettings | null>(null);
@@ -218,13 +222,26 @@ function EstimateView({
       .schedule(data.setId)
       .then((r) => {
         if (!live) return;
+        setScheduleReadFailed("");
         setLoaded({ schedule: r.schedule, margin: r.margin_pct });
         setSavedMeta({ at: r.updated_at, by: r.updated_by });
         // Never priced and never scheduled: open on the editor, because that is the only thing
         // there is to do here.
         if (!r.saved) setMode("schedule");
       })
-      .catch(() => live && setLoaded({ schedule: EMPTY_SCHEDULE, margin: 0 }));
+      .catch((e) => {
+        if (!live) return;
+        if (isNotYet(e)) {
+          // A gate/absence answer (should not occur — the endpoint never 404s — but if it ever
+          // does, an empty editor is the honest rendering of "nothing saved yet").
+          setLoaded({ schedule: EMPTY_SCHEDULE, margin: 0 });
+        } else {
+          // A read that FAILED. The saved schedule and margin may well exist; presenting an
+          // empty editor at 0% would invite re-typing and a cost-price run over a transient
+          // fault. Say so and leave the editor unloaded.
+          setScheduleReadFailed(readFailure(e));
+        }
+      });
     void api.rates().then((r) => live && setRates(r.rows.filter((x) => !x.archived)));
     void api.settings().then((s) => live && setCompany(s.company));
     return () => {
@@ -500,7 +517,15 @@ function EstimateView({
           )}
         </header>
 
-        {mode === "schedule" ? (
+        {scheduleReadFailed ? (
+          <div className="p-5">
+            <WaitingOn title="The saved schedule could not be read">
+              This is a read that failed ({scheduleReadFailed}) — not a schedule that does not
+              exist. Whatever was saved is still saved; reload rather than re-typing, or a
+              transient fault becomes a cost-price run.
+            </WaitingOn>
+          </div>
+        ) : mode === "schedule" ? (
           <ScheduleEditor
             schedule={draft}
             marginPct={margin}
