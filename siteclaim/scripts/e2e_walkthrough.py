@@ -423,6 +423,22 @@ def stage_sublet(route_info) -> None:
 
 # ---------------------------------------------------------------- H. COMBINE (node 43)
 def stage_combine(route_info):
+    # The commercial chain FIRST — an award is the subcontractor's COST, and the combine refuses
+    # to count a cost beside sell-side rows until the company profile can price the
+    # overhead→risk→margin chain. Setting it here is the workflow itself (the percentages are
+    # entered on Company capabilities before anything sells), and it proves the refusal is the
+    # gap-then-fix loop it is meant to be, not a dead end.
+    bare = c.get(f"/bridge/{SET}/combined-pricing").json()
+    check("H0 an award with no commercial chain is a NAMED gap, never a cost counted as sell",
+          any("commercial chain" in g for g in (bare.get("gaps") or [])),
+          json.dumps(bare.get("gaps"))[:200])
+    profile = c.get("/client-boq/company-profile").json()
+    profile.update({"sublet_overhead_pct": 5.0, "sublet_risk_pct": 2.0,
+                    "sublet_margin_pct": 8.0})
+    saved = c.put("/client-boq/company-profile", headers={"X-CBOQ-Actor": "E2E"}, json=profile)
+    check("H0b the commercial percentages enter the company profile",
+          saved.status_code == 200, saved.text[:120])
+
     combined = c.get(f"/bridge/{SET}/combined-pricing").json()
     check("H1 the combined total stands on both engines",
           combined.get("combined_total") is not None, json.dumps(combined)[:200])
@@ -449,6 +465,12 @@ def stage_combine(route_info):
           sublet_line.get("amount") is not None and
           sublet_line.get("displaced_estimate") is not None and
           sublet_line.get("firm_name"),
+          json.dumps(sublet_line)[:200])
+    # The counted amount is SELL — the award cost through the chain just set (×1.05×1.02/0.92),
+    # with the arithmetic shown on the line so a reader can check it.
+    check("H3b the award entered the total at sell, not at cost, and the line shows the chain",
+          (sublet_line.get("amount") or 0) > 699_200.0 and
+          "commercial chain" in (sublet_line.get("note") or ""),
           json.dumps(sublet_line)[:200])
 
 
