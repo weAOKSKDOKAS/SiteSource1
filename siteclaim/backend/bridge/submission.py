@@ -151,7 +151,7 @@ def confirm_final_approval(set_id: str, verdict: str, rationale: str = "", *,
 
     price = None
     if verdict == APPROVE:
-        from bridge import final_pricing
+        from bridge import decisions as decisions_mod, final_pricing
 
         saved = final_pricing.revisions(ref)
         if price_revision_id:
@@ -160,6 +160,16 @@ def confirm_final_approval(set_id: str, verdict: str, rationale: str = "", *,
             raise final_pricing.FinalPricingBlocked(
                 "Choose the final price revision being approved. A price approval cannot float "
                 "free of the BQ, routes and awarded quotes it signs.")
+        elif decisions_mod.stored_decisions(ref).get("decisions"):
+            # No revision built at all, but the tender has ROUTING DECISIONS. The fall-through below
+            # would approve at the offer LETTER's price — which is the self-perform estimate alone
+            # and carries none of the routed or sublet packages. Approving a routed tender at half
+            # its scope is exactly what the final-BQ engine exists to prevent; refuse until one is
+            # built, the same shape as the "choose the revision" refusal above.
+            raise final_pricing.FinalPricingBlocked(
+                "This tender has routing decisions, so its price is the final BQ across every "
+                "package — not the offer letter's self-perform estimate alone. Build and choose a "
+                "final price revision before approving.")
 
     price_id = price.get("revision_id", "") if price else ""
     price_hash = price.get("input_hash", "") if price else ""

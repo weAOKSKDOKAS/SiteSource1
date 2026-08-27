@@ -72,6 +72,27 @@ def test_final_bq_uses_returned_rate_times_client_quantity_and_markup_once(monke
     assert "client quantity 5" in row["note"]
 
 
+def test_a_blocked_bq_freezes_as_a_snapshot_but_the_gate_is_at_approval(monkeypatch):
+    """P0.2 — freezing is a transparent snapshot, and the HARD gate is at approval.
+
+    With the award removed the sublet package has no priced return — a real blocker — so the build
+    is not ready. Freezing it deliberately persists the snapshot carrying ``blockers`` and
+    ``ready_for_approval: false`` OPENLY (the register and estimate read this mid-flight view), and
+    approval is what refuses a not-ready revision by name. The audit's "an authoritative total was
+    freezable over blockers" was a presentation fault, fixed on the Offer tab (label + disabled
+    button), not by losing the snapshot."""
+    _stand_up(monkeypatch)
+    monkeypatch.setattr(award, "load_awards", lambda _set_id: [])
+
+    frozen = final_pricing.persist_current(SET)
+    assert frozen["ready_for_approval"] is False and frozen["blockers"], "blockers carried openly"
+    assert frozen["revision_id"], "the snapshot persists"
+
+    # The gate: a not-ready revision is refused at approval, by name.
+    with pytest.raises(final_pricing.FinalPricingBlocked):
+        final_pricing.require_current_ready_revision(SET, frozen["revision_id"])
+
+
 def test_identical_inputs_reuse_the_same_immutable_revision(monkeypatch):
     _stand_up(monkeypatch)
     first = final_pricing.persist_current(SET, created_by="Estimator")

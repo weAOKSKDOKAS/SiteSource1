@@ -95,7 +95,13 @@ def compose(set_id: str, *, priced_rows: list[dict], units: list[dict],
     """
     result = CombinedPricing(set_id=set_id, letter_price=letter_price,
                              open_questions=list(OPEN_QUESTIONS))
-    amounts = {row["full_ref"]: row.get("amount") for row in priced_rows}
+    # A placeholder-priced row is a stand-in, not real money — map its amount to None so every gap
+    # test and the self-perform total below treat it exactly as an unpriced row: surfaced as a gap,
+    # never quietly summed into the combined total.
+    amounts = {
+        row["full_ref"]: (None if row.get("source") == "placeholder" else row.get("amount"))
+        for row in priced_rows
+    }
     items_of = {u["package_key"]: list(u["item_refs"]) for u in units}
     award_by_key = {a["package_key"]: a for a in awards}
 
@@ -286,7 +292,10 @@ def combined_pricing(set_id: str, rev: Optional[int] = None) -> CombinedPricing:
         letter = cb_store.load_letter(conn, ref)
         try:
             priced = _costing(conn, ref, rev)["priced"]
-            priced_rows = [{"full_ref": r.full_ref, "amount": r.amount} for r in priced.rows]
+            # Carry the row's SOURCE across the seam. A placeholder-priced row has a stand-in
+            # amount, not a real one, and without its source compose() counted it as priced money.
+            priced_rows = [{"full_ref": r.full_ref, "amount": r.amount, "source": r.source}
+                           for r in priced.rows]
         except Exception as exc:  # noqa: BLE001 — no bill imported yet is a state, not a crash
             priced_rows = []
             no_bill_reason = str(exc)

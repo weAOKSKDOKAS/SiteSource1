@@ -126,6 +126,24 @@ def test_a_self_perform_package_with_unpriced_items_is_under_priced_and_says_so(
     assert any("1.2" in g and "no amount" in g for g in result.gaps)
 
 
+def test_a_placeholder_priced_row_is_a_gap_not_real_money_in_the_total():
+    """A placeholder rate is a stand-in nobody has settled — its amount is not real money. The seam
+    dropped the row's `source`, so a placeholder was summed into the combined total as if priced.
+    Carried across now, a placeholder is treated exactly like a row with no amount: named as a gap,
+    left out of the self-perform sum."""
+    result = combine.compose(
+        SET,
+        priced_rows=[
+            {"full_ref": "1.1", "amount": 100.0, "source": "typed"},
+            {"full_ref": "1.2", "amount": 999.0, "source": "placeholder"},
+        ],
+        units=_units(**{"gi:1": ["1.1", "1.2"]}),
+        sublet_packages=[], self_perform_packages=["gi:1"], awards=[])
+
+    assert result.self_perform_total == pytest.approx(100.0), "the placeholder 999 is not summed"
+    assert any("1.2" in g and "no amount" in g for g in result.gaps), "the placeholder is a named gap"
+
+
 def test_no_routing_at_all_is_simply_the_priced_bill():
     result = combine.compose(SET, priced_rows=_priced(**{"1.1": 100.0}), units=[],
                              sublet_packages=[], self_perform_packages=[], awards=[])

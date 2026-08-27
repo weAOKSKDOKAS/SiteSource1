@@ -471,7 +471,12 @@ function FinalPricingPanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <SectionLabel>AUTHORITATIVE FINAL BQ</SectionLabel>
+            {/* The word "AUTHORITATIVE" is earned by readiness, not printed regardless of it — a
+                total with blockers is a draft, and calling it authoritative is what let it be
+                frozen and then refused at approval. */}
+            <SectionLabel>
+              {live.ready_for_approval ? "AUTHORITATIVE FINAL BQ" : "DRAFT — NOT READY FOR APPROVAL"}
+            </SectionLabel>
             <Chip className={cx(
               "font-cb-mono text-[10px]",
               live.ready_for_approval
@@ -560,7 +565,19 @@ function FinalPricingPanel({
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button variant="brass" onClick={() => void build()} disabled={building}>
+        {/* Freeze is disabled while blockers stand: the backend refuses it with a 409 too, but a
+            live button over a draft total invited the click the server then rejected. One flag now
+            drives the banner, the label and this button. */}
+        <Button
+          variant="brass"
+          onClick={() => void build()}
+          disabled={building || !live.ready_for_approval}
+          disabledReason={
+            !live.ready_for_approval && !building
+              ? `${live.blockers.length} blocker(s) must clear before this BQ can be frozen.`
+              : undefined
+          }
+        >
           {building ? "Freezing…" : currentSaved ? `Rebuild ${currentSaved.revision_id}` : "Freeze this final BQ"}
         </Button>
         {currentSaved && (

@@ -511,7 +511,16 @@ def build_current(set_id: str, rev: Optional[int] = None) -> dict:
 
 
 def persist_current(set_id: str, rev: Optional[int] = None, *, created_by: str = "operator") -> dict:
-    """Freeze the live assembly.  Rebuilding identical inputs returns the same revision."""
+    """Freeze the live assembly.  Rebuilding identical inputs returns the same revision.
+
+    A revision may be frozen while it still has blockers — deliberately. Freezing is a transparent
+    SNAPSHOT that carries its ``blockers`` and ``ready_for_approval: false`` openly; the HARD gate is
+    ``require_current_ready_revision`` at approval/submission, which refuses a not-ready revision by
+    name. The audit's "an authoritative total was freezable over blockers" is a PRESENTATION fault,
+    fixed where it lived — the Offer tab no longer labels a not-ready total "authoritative" and
+    disables the freeze button until it is ready — not a reason to lose the snapshot the register
+    and estimate both rely on for their open, mid-flight view.
+    """
     body = build_current(set_id, rev)
     ref = body["set_id"]
     conn = bridge_conn()
