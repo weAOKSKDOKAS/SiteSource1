@@ -67,9 +67,16 @@ function rows(data: SetData): Row[] {
   const failed = (key: string) => data.failures[key];
   const partCount = data.parts?.count ?? 0;
   const unreadable = data.parts?.unreadable ?? 0;
+  // Count from the SAME vocabulary the register writes. There is no `proposed` status — the
+  // register's states are rule_flagged | candidate | uncovered | unresolved | citation_failed |
+  // confirmed | dismissed | query — so reading `statuses.proposed` reported 0 undecided on every
+  // tender, however many lines were still open (the "0 line(s) still want a verdict" bug). Decided
+  // INCLUDES a query, exactly as Register.tsx does (a negotiated line is a decision); undecided is
+  // everything else, so the two surfaces can never disagree again.
   const statuses = data.register?.status_counts ?? {};
-  const decided = (statuses.confirmed ?? 0) + (statuses.dismissed ?? 0);
-  const undecided = statuses.proposed ?? 0;
+  const total = Object.values(statuses).reduce((sum, n) => sum + n, 0);
+  const decided = (statuses.confirmed ?? 0) + (statuses.dismissed ?? 0) + (statuses.query ?? 0);
+  const undecided = total - decided;
 
   const out: Row[] = [];
 

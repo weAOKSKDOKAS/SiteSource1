@@ -119,6 +119,24 @@ export interface SetData {
 
 const EMPTY_GATES: GateStates = { manifest: false, review: false, scope: false };
 
+/** Human names for the read keys in `data.failures`. The banner used to print the raw keys
+ *  ("— bid."), which name an internal field, not the thing a person lost. Anything not listed
+ *  falls back to its key rather than vanishing. */
+const READ_LABELS: Record<string, string> = {
+  manifest: "the split manifest",
+  parts: "the tender's parts",
+  register: "the review register",
+  citations: "the citations",
+  scope: "the scope additions",
+  proposal: "the routing proposal",
+  decisions: "the routing decisions",
+  site: "the take-off",
+  submission: "the approval state",
+  closeout: "the closeout record",
+  bid: "the bid decision",
+};
+const readLabel = (key: string) => READ_LABELS[key] ?? key;
+
 /** The app-bar title for every screen that is not a shelf or a set. Typed as a TOTAL record over
  *  both id unions, so adding a screen to `routes.ts` and forgetting its title is a compile error
  *  rather than an `undefined` in the app bar. The previous inline object literal was exactly the
@@ -288,7 +306,11 @@ export default function ClientBoqApp() {
     Promise.all([loadSets().catch(() => [] as SetRow[]), loadTeam().catch(() => [] as TeamMember[])])
       .then(([, members]) => {
         // First run with nobody picked: ask. Not a login — attribution.
-        if (!members.length || !window.localStorage.getItem("cboq.currentUser")) setPickerOpen(true);
+        // Guard on the PARSED id, not the raw storage key: `usePersisted` writes JSON, so an unset
+        // user is the string `""` stored as `'""'` — which is truthy, so the raw-key check never
+        // fired and nobody was ever asked to say who they are. Then X-CBOQ-Actor went unset and
+        // every verdict was signed by no one while the sidebar still showed a name.
+        if (!members.length || !currentUserId) setPickerOpen(true);
       })
       .finally(() => setLoaded(true));
     void loadCriteria();
@@ -1063,7 +1085,7 @@ function SetView({
             <span className="font-semibold">
               {Object.keys(data.failures).length} of this tender's reads did not come back
             </span>{" "}
-            — {Object.keys(data.failures).join(", ")}. Anything on screen that depends on{" "}
+            — {Object.keys(data.failures).map(readLabel).join(", ")}. Anything on screen that depends on{" "}
             {Object.keys(data.failures).length > 1 ? "them" : "it"} is showing a gap in what was
             read, not a step that has not run. Reload once the server is answering again.
           </p>
