@@ -3591,6 +3591,24 @@ def _import_workbook(set_id: str, filename: str, payload: bytes, *,
             raise HTTPException(status_code=422,
                                 detail=f"Could not read {filename!r} as a bill of quantities: {exc}")
         store.save_bill_revision(conn, bill, doc_id=doc_id)
+        # CARRY THE COSTING DECISIONS FORWARD. costing_state is keyed by (set_id, rev), and a
+        # re-import mints a NEW rev — so without this, opening a revised bill silently reverted
+        # every typed rate, mapping and assumption verdict to the regex proposals, an afternoon of
+        # pricing lost to receiving an addendum. Only on a genuinely new rev (a browser upload,
+        # rev is None) and only from the immediately prior operative rev: a typed rate for a line
+        # the new bill no longer prints is dropped (it can attach to nothing); mappings and verdicts
+        # ride across whole (a stale key is inert). The counts ride on the response so the carry is
+        # visible, never silent.
+        carried_rates = dropped_rates = 0
+        if rev is None and target_rev >= 1:
+            prior = store.load_costing_state(conn, set_id, target_rev - 1)
+            if prior["mapping"] or prior["submitted"] or prior["verdicts"]:
+                live_refs = {i.full_ref for i in bill.items}
+                kept = {r: v for r, v in prior["submitted"].items() if r in live_refs}
+                carried_rates = len(kept)
+                dropped_rates = len(prior["submitted"]) - carried_rates
+                store.save_costing_state(conn, set_id, target_rev, mapping=prior["mapping"],
+                                         submitted=kept, verdicts=prior["verdicts"], actor=actor)
         store.touch_set(conn, set_id, actor)
         return {
             "set_id": set_id, "rev": target_rev, "items": len(bill.items),
@@ -3599,6 +3617,8 @@ def _import_workbook(set_id: str, filename: str, payload: bytes, *,
             "pre_priced": sum(1 for i in bill.items if i.pre_priced),
             "notes": bill.notes,
             "item_notes": [{"full_ref": i.full_ref, "notes": i.notes} for i in bill.items if i.notes],
+            "costing_carried": carried_rates,
+            "costing_dropped": dropped_rates,
         }
     finally:
         conn.close()

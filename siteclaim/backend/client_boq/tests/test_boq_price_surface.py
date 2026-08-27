@@ -62,6 +62,39 @@ def _drilling_ref(client) -> str:
     return refs[0]
 
 
+_XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def test_costing_decisions_carry_across_a_bill_reimport(client, priced, tmp_path):
+    """Audit 25 — a bill re-import must not silently discard an afternoon of pricing.
+
+    costing_state is keyed by (set_id, rev) and a re-import mints a NEW rev, so a typed rate settled
+    on rev 0 was invisible to rev 1 — every decision reverted to the regex proposal the moment an
+    addendum arrived. The settled rate must survive onto the new revision."""
+    from client_boq import store
+
+    ref = _refs(client)[0]
+    conn = store.get_conn()
+    try:
+        store.save_costing_state(conn, SET, 0, submitted={ref: 123.45}, actor="SW")
+    finally:
+        conn.close()
+
+    path = build_bill_workbook(tmp_path / "bq-1.xlsx", 0)          # same shape -> a new revision
+    with open(path, "rb") as handle:
+        resp = client.post(f"{BASE}/boq/import", data={"set_id": SET},
+                           files={"file": (path.name, handle.read(), _XLSX_MIME)})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["rev"] == 1 and body["costing_carried"] >= 1, "the carry is reported, not silent"
+
+    conn = store.get_conn()
+    try:
+        assert store.load_costing_state(conn, SET, 1)["submitted"].get(ref) == 123.45
+    finally:
+        conn.close()
+
+
 class TestWhatARateMustCover:
     def test_the_list_arrives_with_nothing_ticked(self, client, priced):
         ref = _drilling_ref(client)
