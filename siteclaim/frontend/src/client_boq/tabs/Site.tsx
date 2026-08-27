@@ -383,7 +383,10 @@ function ScheduleRail({
       </div>
 
       <div className="border-b border-cb-border p-3">
-        <SectionLabel>ROWS THAT ADD UP</SectionLabel>
+        {/* This is the length = soil + rock RECONCILIATION, not a list of passing rows — the red
+            lines below are the ones that do NOT add up, so the old "ROWS THAT ADD UP" heading sat
+            directly over its own counter-examples. */}
+        <SectionLabel>DOES THE ARITHMETIC AGREE? (length = soil + rock)</SectionLabel>
         <RailLine
           label="length = soil + rock"
           value={`${good} of ${schedule.stations.length}`}

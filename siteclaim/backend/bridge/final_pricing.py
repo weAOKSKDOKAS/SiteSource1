@@ -677,8 +677,13 @@ def workbook_bytes(snapshot: dict, *, audience: str = "client") -> bytes:
                 row.get("qty"), row.get("rate_to_submit"), None,
             ])
             excel_row = sheet.max_row
+            # ROUND each row's amount to 2dp so the sheet's =SUM() equals the Summary's
+            # tender_total, which is the sum of the SAME per-row rounded amounts. Without the round,
+            # =SUM(qty*rate) accumulated the per-row rounding the Python total had already dropped,
+            # and the one workbook carried two different tender totals.
             sheet.cell(excel_row, 7).value = (
-                f'=IF(F{excel_row}="","",IF(E{excel_row}="",F{excel_row},E{excel_row}*F{excel_row}))')
+                f'=IF(F{excel_row}="","",IF(E{excel_row}="",F{excel_row},'
+                f'ROUND(E{excel_row}*F{excel_row},2)))')
         else:
             sheet.append([
                 row.get("bill_no"), row.get("full_ref"), row.get("description"), row.get("unit"),
@@ -689,7 +694,8 @@ def workbook_bytes(snapshot: dict, *, audience: str = "client") -> bytes:
             ])
             excel_row = sheet.max_row
             sheet.cell(excel_row, 14).value = (
-                f'=IF(M{excel_row}="","",IF(E{excel_row}="",M{excel_row},E{excel_row}*M{excel_row}))')
+                f'=IF(M{excel_row}="","",IF(E{excel_row}="",M{excel_row},'
+                f'ROUND(E{excel_row}*M{excel_row},2)))')
 
     total_row = sheet.max_row + 1
     amount_col = 7 if audience == "client" else 14

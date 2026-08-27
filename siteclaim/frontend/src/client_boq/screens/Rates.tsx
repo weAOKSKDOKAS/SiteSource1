@@ -60,10 +60,12 @@ export function Rates({
           )}
         </div>
         <p className="mt-1 max-w-[640px] font-cb-sans text-[11px] leading-[1.6] text-cb-muted">
-          The rate book every estimate prices from. A schedule line names a rate by its id; a
-          rate that is archived — or was never here — prices at 0 with a{" "}
-          <span className="font-cb-mono text-[10px]">missing_rate</span> flag rather than a
-          number nobody stands behind. Edits stamp your name and apply to the next run.
+          The rate book the priced <strong>client bill</strong> matches its item rate-ids against. A
+          line that names a rate archived — or never here — prices at 0 with a{" "}
+          <span className="font-cb-mono text-[10px]">missing_rate</span> flag rather than a number
+          nobody stands behind. Edits stamp your name and apply to the next run. The self-perform
+          drilling spread — rig-day, driller, GFT, mobilisation — is set on the{" "}
+          <strong>Costing model</strong> screen, not here.
         </p>
 
         {rates.seed_duplicates.length > 0 && (

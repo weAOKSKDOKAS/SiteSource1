@@ -278,6 +278,11 @@ def post_route_analyze(set_id: str) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        # A cross-trade duplicate item_ref breaks route_units' invariant — one bill line cannot
+        # belong to two trades. It surfaced as a generic 500 with a "try again" the retry can never
+        # satisfy; name the collision as a 422 the screen can show instead.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {**body, "notes": notes}
 
 
@@ -332,7 +337,13 @@ def get_route_proposal(set_id: str) -> dict:
     """
     from bridge import decisions
 
-    return decisions.stored_proposal(set_id)
+    try:
+        return decisions.stored_proposal(set_id)
+    except ValueError as exc:
+        # Same cross-trade duplicate as /route/analyze, but here on a PURE READ the step chips make:
+        # a 500 read as "the route read failed" on every screen. A 422 naming the duplicate is the
+        # honest state — the data cannot be routed until the collision is resolved.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/{set_id}/route/decisions")
