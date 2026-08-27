@@ -142,7 +142,7 @@ export function stepStates(
     // The brain never waits, never blocks, and is never "done" — it is an overview you can open
     // at any point, and a briefing is a reading of a moment, not a step a tender passes.
     brain: { kind: "open" },
-    documents: gates.manifest ? { kind: "done" } : has.parts ? { kind: "open" } : { kind: "open" },
+    documents: gates.manifest ? { kind: "done" } : { kind: "open" },
     register: gates.review
       ? { kind: "done" }
       : has.register
