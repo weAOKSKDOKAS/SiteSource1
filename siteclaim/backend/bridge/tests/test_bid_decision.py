@@ -105,6 +105,47 @@ def test_a_damaged_factors_blob_is_reported_rather_than_dropped(tmp_path, monkey
     assert stored["factors"] == {"_unreadable": "{not json"}
 
 
+def test_a_row_from_before_basis_hash_reads_instead_of_500ing():
+    """P0.1 — the live Bid tab returned HTTP 500.
+
+    A ``bridge_bid_decisions`` table created by an older build has no ``basis_hash`` column.
+    ``load_bid_decision`` is a pure read and does not run the migration, so ``_decision_row`` met a
+    ``sqlite3.Row`` with no such column and ``row["basis_hash"]`` raised ``IndexError`` — which the
+    router did not catch, so the tab 500'd and the operator could not make the go/no-go call at all.
+    The row must read as a decision that predates basis tracking, not crash."""
+    from bridge.identity import bridge_conn, run_ref_for
+
+    ref = run_ref_for(SET)
+    conn = bridge_conn()
+    try:
+        # The exact schema shipped BEFORE basis_hash existed — no such column.
+        conn.executescript(
+            """
+            CREATE TABLE bridge_bid_decisions (
+                set_id       TEXT PRIMARY KEY,
+                verdict      TEXT NOT NULL,
+                rationale    TEXT NOT NULL DEFAULT '',
+                factors_json TEXT NOT NULL DEFAULT '{}',
+                decided_by   TEXT NOT NULL DEFAULT 'operator',
+                decided_at   TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO bridge_bid_decisions (set_id, verdict, rationale, decided_at) "
+            "VALUES (?, 'bid', '', '2026-01-01T00:00:00Z')",
+            (ref,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    loaded = bid.load_bid_decision(SET)   # must not raise
+    assert loaded is not None
+    assert loaded["verdict"] == "bid"
+    assert loaded["basis_hash"] == "", "a pre-migration row carries no basis and reads as blank"
+
+
 def test_the_verdicts_are_exactly_three_and_no_bid_is_one_of_them():
     """The RULE never proposes `no_bid` (see `recommend`), but a PERSON must be able to record it —
     that is the whole point of the decision being theirs."""

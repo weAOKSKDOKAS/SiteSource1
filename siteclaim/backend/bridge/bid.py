@@ -114,7 +114,13 @@ def _decision_row(row: sqlite3.Row, conn: sqlite3.Connection) -> dict:
         factors = {"_unreadable": row["factors_json"]}
     from client_boq import store as cb_store
 
-    basis = row["basis_hash"] or ""
+    # Tolerate a row from BEFORE the basis_hash column existed. `load_bid_decision` is a pure read
+    # and does not run the migration (that would be DDL on a read path), so a table created by an
+    # older build reaches here without the column — and `row["basis_hash"]` on a sqlite3.Row raises
+    # IndexError, which the router did not catch, so the Bid tab 500'd and the operator could not
+    # make the go/no-go call at all. A missing basis is exactly a decision that "predates basis
+    # tracking": read it as "" and the stale-reason below already tells them to record it again.
+    basis = (row["basis_hash"] if "basis_hash" in row.keys() else "") or ""
     review = cb_store.review_approval_state(conn, row["set_id"])
     current_basis = review["current_basis_hash"]
     # No review evidence at all is the compatibility seam for an isolated historical/unit-test
