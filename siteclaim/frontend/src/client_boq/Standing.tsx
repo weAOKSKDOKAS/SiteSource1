@@ -23,7 +23,6 @@
 
 import type { SetData } from "./App";
 import type { TabId } from "./chrome";
-import { nextFor } from "./next";
 import { SectionLabel, cx } from "./ui";
 
 type Tone = "done" | "open" | "waiting" | "unknown";
@@ -49,16 +48,23 @@ const TONE_CLS: Record<Tone, string> = {
   unknown: "text-cb-bad-dark",
 };
 
+/** Human words for the recorded verdict — the board printed the raw enum ("recorded: no_bid"). */
+const BID_LABEL: Record<string, string> = { bid: "BID", no_bid: "NO BID", clarify: "CLARIFY" };
+
 /** One plain sentence for the top of the screen. Deliberately about the STAGE rather than a
  *  count — "where am I" is the question somebody opening a tender is actually asking. */
 function headline(data: SetData): string {
-  if (!data.gates.manifest) return "The binder is in and split. Nobody has approved the split yet.";
+  // The order IS nextFor's order, so the sentence at the top and the action underneath cannot name
+  // two different stages. It runs through the bid decision (which the old headline skipped, so a
+  // recorded NO BID was invisible and a tender awaiting its first decision read as "no bill yet").
+  if (!data.gates.manifest) return "The split is proposed. Nobody has approved it yet.";
   if (!data.parts?.count) return "The split is approved, but no part came out of it.";
   if (!data.register) return "The parts are cut. The contract has not been reviewed yet.";
   if (!data.gates.review) return "The review has run. Its register still wants your verdicts.";
-  if (!data.hasBill) return "The register is approved. No bill of quantities has been imported yet.";
-  if (!data.gates.scope) return "The bill is in and pricing. The scope is not approved yet.";
+  if (data.bidVerdict === "no_bid") return "Recorded NO BID. Nothing downstream is waiting on you.";
+  if (!data.bidVerdict) return "The terms are read. Bid or no-bid is the next decision.";
   if (Boolean(data.submission?.submission)) return "Submitted. What remains is the outcome.";
+  if (!data.hasBill) return "The tender is on. No bill of quantities has been priced yet.";
   return "Everything upstream is approved. This tender is at the price.";
 }
 
@@ -82,7 +88,9 @@ function rows(data: SetData): Row[] {
 
   out.push({
     label: "The binder",
-    tone: data.gates.manifest ? "done" : "open",
+    // The tone has to consult the same failed() the detail does, or a read that 500'd shows a
+    // green tick beside "the parts could not be read".
+    tone: failed("parts") ? "unknown" : data.gates.manifest ? "done" : "open",
     tab: "documents",
     detail: failed("parts")
       ? `the parts could not be read (${failed("parts")}) — this is a gap in the read, not an empty tender`
@@ -108,24 +116,31 @@ function rows(data: SetData): Row[] {
 
   out.push({
     label: "The bid decision",
-    tone: data.bidVerdict ? "done" : data.register ? "open" : "waiting",
+    tone: failed("bid") ? "unknown"
+      : data.bidVerdict ? "done" : data.register ? "open" : "waiting",
     tab: "bid",
-    detail: data.bidVerdict
-      ? `recorded: ${data.bidVerdict}`
-      : data.register
-        ? "not recorded — the terms are read, so this is the first real decision"
-        : "waits on the review, because deciding before reading the terms is guessing",
+    detail: failed("bid")
+      ? `the bid decision could not be read (${failed("bid")})`
+      : data.bidVerdict
+        ? `recorded: ${BID_LABEL[data.bidVerdict] ?? data.bidVerdict}`
+        : data.register
+          ? "not recorded — the terms are read, so this is the first real decision"
+          : "waits on the review, because deciding before reading the terms is guessing",
   });
 
   out.push({
     label: "The scope additions",
+    // The gate is authoritative (from the set row), so the tone stays honest even if the scope
+    // DRAFT read failed; the detail says so rather than claiming "not compiled".
     tone: data.gates.scope ? "done" : data.scope ? "open" : "waiting",
     tab: "register",
     detail: data.gates.scope
       ? "frozen — the register's confirmed positions are the offer's scope"
-      : data.scope
-        ? "compiled and waiting to be frozen (Register · additions)"
-        : "not compiled yet — open the additions in the register",
+      : failed("scope")
+        ? `the scope draft could not be read (${failed("scope")})`
+        : data.scope
+          ? "compiled and waiting to be frozen (Register · additions)"
+          : "not compiled yet — open the additions in the register",
   });
 
   out.push({
@@ -137,15 +152,30 @@ function rows(data: SetData): Row[] {
       : "no bill of quantities imported — the engine prices the client's own bill",
   });
 
+  // The offer's real lifecycle: submitted → approved (and the approval still current) → a revision
+  // was requested → waiting. Reading "approved" off the mere PRESENCE of an approval object called
+  // a superseded approval current and a `revise` "approved and not yet submitted"; and the tone's
+  // `hasBill ? "waiting" : "waiting"` was a dead branch. It now mirrors Offer.tsx's isApproved.
+  const approvalVerdict = data.submission?.approval?.verdict;
+  const approvedNow = approvalVerdict === "approve" && Boolean(data.submission?.approval_current);
   out.push({
     label: "The offer",
-    tone: Boolean(data.submission?.submission) ? "done" : data.hasBill ? "waiting" : "waiting",
+    tone: failed("submission") ? "unknown"
+      : data.submission?.submission ? "done"
+      : approvedNow || approvalVerdict === "revise" ? "open"
+      : "waiting",
     tab: "offer",
-    detail: Boolean(data.submission?.submission)
-      ? "submitted"
-      : Boolean(data.submission?.approval)
-        ? "approved and not yet submitted"
-        : "waits on a price to put in it",
+    detail: failed("submission")
+      ? `the approval state could not be read (${failed("submission")})`
+      : data.submission?.submission
+        ? "submitted"
+        : approvedNow
+          ? "approved and not yet submitted"
+          : approvalVerdict === "approve"
+            ? "the price changed after approval — re-approve the offer"
+            : approvalVerdict === "revise"
+              ? "a revision was requested — back with the estimator"
+              : "waits on a price to put in it",
   });
 
   return out;
@@ -160,7 +190,6 @@ export function Standing({
    *  there. This board reports; it decides nothing, exactly like the briefing under it. */
   onGo: (tab: TabId) => void;
 }) {
-  const next = nextFor(data);
   const board = rows(data);
 
   return (
@@ -169,26 +198,9 @@ export function Standing({
         {headline(data)}
       </p>
 
-      {/* THE ONE NEXT THING. The shell already computes this for the strip's NEXT line; showing
-          it here as an action is the difference between a status page and a place to start. */}
-      <div className="flex flex-wrap items-center gap-3 rounded-cb-card border border-cb-brass-line bg-cb-brass-tint px-4 py-3">
-        <span className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-brass-text">
-          DO THIS NEXT
-        </span>
-        <span className="min-w-0 flex-1 font-cb-sans text-[12px] leading-[1.5] text-cb-body">
-          {next.sentence}
-        </span>
-        {next.tab && next.go && (
-          <button
-            type="button"
-            onClick={() => onGo(next.tab as TabId)}
-            className="cb-press flex-none rounded-cb-btn bg-cb-ink px-3 py-1.5 font-cb-sans text-[11px] font-semibold text-cb-surface"
-          >
-            {next.go} →
-          </button>
-        )}
-      </div>
-
+      {/* The next-action lived here AND on the shell's NEXT strip above every tab — the same
+          sentence and button twice, ~30px apart, on the Brain. The strip is universal, so the
+          board keeps to what it is: the state, in rows. */}
       <div>
         <SectionLabel>WHERE IT STANDS — NO MODEL INVOLVED, THIS IS JUST THE STATE</SectionLabel>
         <div className="mt-2 overflow-hidden rounded-cb-card border border-cb-border">

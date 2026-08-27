@@ -17,7 +17,7 @@ import { api, isNotYet, runJob } from "../api";
 import type { TabId } from "../chrome";
 import type { Briefing, JobState } from "../types";
 import { Standing } from "../Standing";
-import { Button, SectionLabel, WaitingOn } from "../ui";
+import { Button, SectionLabel, WaitingOn, cx } from "../ui";
 
 export function BrainTab({
   data,
@@ -154,10 +154,21 @@ export function BrainTab({
                   It proposed nothing — which is itself information.
                 </p>
               )}
-              {briefing.actions.map((action) => (
+              {briefing.actions.map((action) => {
+                // A briefing is a SNAPSHOT; the board beside it is live. If the gate this action
+                // points at has closed since the brain ran, the proposal is stale — say so rather
+                // than have the model keep asking for a decision the board shows is already made.
+                const stale =
+                  (action.tab === "documents" && data.gates.manifest) ||
+                  (action.tab === "register" && data.gates.review) ||
+                  (action.tab === "bid" && Boolean(data.bidVerdict));
+                return (
                 <div
                   key={action.action_id}
-                  className="mt-2 rounded-cb-card border border-cb-border bg-cb-page px-3 py-2.5"
+                  className={cx(
+                    "mt-2 rounded-cb-card border px-3 py-2.5",
+                    stale ? "border-cb-border bg-cb-panel opacity-60" : "border-cb-border bg-cb-page",
+                  )}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-cb-sans text-[11.5px] font-semibold text-cb-ink-text">
@@ -166,6 +177,11 @@ export function BrainTab({
                     <span className="font-cb-mono text-[10px] tracking-cb-chip text-cb-faint">
                       → {action.tab.toUpperCase()}
                     </span>
+                    {stale && (
+                      <span className="font-cb-mono text-[10px] font-semibold tracking-cb-chip text-cb-muted">
+                        · DONE SINCE — THIS BRIEFING PREDATES THE BOARD
+                      </span>
+                    )}
                     <span className="ml-auto">
                       <Button onClick={() => onGo(action.tab as TabId)}>Go — the decision is there</Button>
                     </span>
@@ -184,7 +200,8 @@ export function BrainTab({
                     </p>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </section>
 
             {briefing.stripped.length > 0 && (

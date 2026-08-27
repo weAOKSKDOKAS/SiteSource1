@@ -153,9 +153,18 @@ export function nextFor(data: SetData): NextAction {
   // be approved — or, worse, submitted.
   const submission = unknown(data, "submission", "this tender's approval state");
   if (submission) return submission;
-  if (data.submission?.approval?.verdict !== "approve") {
+  // Approved means the verdict is `approve` AND that approval still matches the current price —
+  // exactly Offer.tsx's isApproved. Reading approval off the verdict alone sent an estimator to
+  // "record the submission" on a price that changed after it was approved, where Offer has withdrawn
+  // the submit block and put re-approval in its place: the button they were told to press is gone.
+  const approvedNow =
+    data.submission?.approval?.verdict === "approve" && Boolean(data.submission?.approval_current);
+  if (!approvedNow) {
     return {
-      sentence: "the price is built — read the offer and approve it.",
+      sentence:
+        data.submission?.approval?.verdict === "approve"
+          ? "the price changed after it was approved — re-approve the offer before submitting."
+          : "the price is built — read the offer and approve it.",
       tab: "offer", go: "Open Offer",
     };
   }
